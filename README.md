@@ -7,14 +7,17 @@ A free userscript that makes Pixiv novel listings easier to browse. No paid APIs
 - **English tags.** Uses Pixiv's own community tag translations (which usually have the official character names), then your own glossary. Tags with no translation get a machine guess, marked with `≈`.
 - **Name glossary.** Your `日本語 = English` entries are swapped into the text *before* translating, so names come out right. Character names from Pixiv's tag translations are picked up automatically too.
 - **Compilations.** Shows a contents list built from the author's `[chapter:]` headings. For short-story collections and logs (短編集 / まとめ / ログ / 再録 / 合集…), it falls back to splitting at divider lines (◆◇◆, ＊＊＊) or one story per page.
+- **Series.** Series cards on listings show the series' full description, episode count and length, and every episode as its own entry with title, tags and description. Episode rows on a series page get the same.
 - **List-style novels.** When a novel is a list of links to other Pixiv novels, each linked novel gets its own entry with title, length, tags and description.
 - **Narrow cards** (carousels, cover grids) show the same info in a popup when you hover.
 
 ## Across all of Pixiv
 - **Tag names everywhere.** Tag links on any page (artworks, manga, novels) get their English name. Tags naming the same character or game are merged: the first shows the name, the rest are dimmed.
 - **Learns aliases as you browse.** Pixiv's own data includes tag translations, often linking a Japanese tag to its Chinese spellings. The script picks these up from every page you visit, so new characters link up without you listing them.
-- **Alias search** (button at bottom right). Type `Yixuan, ZZZ, -BL` and it builds `(all Yixuan tags) (all ZZZ tags) -BL tags` as a Pixiv search for novels, artworks or both. **Find more aliases** asks Pixiv for related tags with the same English name.
-- **"+" on search pages.** Every tag on a search results page, related tags included, gets a small **+**: add it to one of your search's OR groups, add it as a new required term, or exclude it. Ticking "remember" saves it as an alias for next time.
+- **Saved groups.** A group is one character, game or theme with every tag that means it. Edit them under **Search → Edit groups…**. Their tags are merged across Pixiv.
+- **Search composer** (button at bottom right). Click groups to insert them as `(tag OR tag …)` blocks, or − to exclude; type in English or romaji and pick from Pixiv's own tag suggestions; check or edit the finished query, then search novels, artworks or both.
+- **Batch search.** One main query plus a list (e.g. Robin, swimsuit, ZZZ), each run as its own search. A bar at the bottom steps through them or opens them all as tabs.
+- **"+" on search pages.** Every tag on a search results page, related tags included, gets a small **+**: add it to one of your search's OR groups, add it as a new required term, or exclude it. **Save to group** adds it to one of your saved groups.
 - **Your glossary.** `a | b | c = Name` merges tags Pixiv hasn't linked.
 
 ## Translation (free)

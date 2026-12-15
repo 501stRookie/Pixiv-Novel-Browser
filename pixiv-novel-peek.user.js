@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.5.0
+// @version      1.8.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @connect      translate.googleapis.com
 // @run-at       document-idle
@@ -22,16 +23,33 @@
   const DEFAULTS = {
     engine: 'auto',        // auto | chrome | google | off
     autoTranslate: true,   // translate as soon as a card loads
-    glossary: [            // "日本語 = English" one per line; "a | b | c = English" for many tags of one thing
-      '# One character, many tags: list every variant on the left, separated by |',
-      'イーシェン | 仪玄 | 儀玄 | Yixuan = Yixuan',
-      'レミエール | レミエール・ダン | RemielleDan | Remielle | 蕾米埃尔 | ラミル = Remielle',
-      '知更鸟 | ロビン | Robin = Robin',
-    ].join('\n'),
+    glossary: '',          // "日本語 = English" one per line (single names and terms)
     glossaryVer: 0,
   };
   const settings = Object.assign({}, DEFAULTS, GM_getValue('settings', {}));
   const saveSettings = () => GM_setValue('settings', settings);
+
+  // Saved groups: one character / game / anything, with every tag that means it.
+  let groups = GM_getValue('groups', [
+    { name: 'Yixuan', tags: ['イーシェン', '仪玄', '儀玄', 'Yixuan'] },
+    { name: 'Remielle', tags: ['レミエール', 'レミエール・ダン', 'RemielleDan', 'Remielle', '蕾米埃尔', 'ラミル'] },
+    { name: 'Robin', tags: ['知更鸟', 'ロビン', 'ロビン(スターレイル)', 'Robin'] },
+    { name: 'Zenless Zone Zero', tags: ['ゼンレスゾーンゼロ', 'ゼンゼロ', '绝区零', '絕區零', 'ZZZ'] },
+    { name: 'Honkai: Star Rail', tags: ['崩壊：スターレイル', 'スターレイル', '崩スタ', 'スタレ', '崩坏：星穹铁道', '星穹铁道', 'HSR'] },
+  ]);
+  function saveGroups() {
+    groups = groups.filter((g) => g.name.trim() && g.tags.length);
+    GM_setValue('groups', groups);
+    settings.glossaryVer++;
+    saveSettings();
+    userGlossCache = null;
+    glossaryList = null;
+    normIndex = null;
+  }
+  function findGroupFor(terms) {
+    const low = new Set(terms.map((t) => t.toLowerCase()));
+    return groups.find((g) => low.has(g.name.toLowerCase()) || g.tags.some((t) => low.has(t.toLowerCase())));
+  }
 
   // ---------------------------------------------------------------- caches
   const TTL = 7 * 24 * 3600 * 1000;
@@ -133,7 +151,9 @@
     return normIndex;
   }
 
+  let userGlossCache = null;
   function parseUserGlossary() {
+    if (userGlossCache) return userGlossCache;
     const map = {};
     for (const line of settings.glossary.split('\n')) {
       const m = line.match(/^\s*(.+?)\s*(?:=|→|->|\t)\s*(.+?)\s*$/);
@@ -141,6 +161,11 @@
       for (const alias of m[1].split(/\s*[|｜]\s*/)) if (alias) map[alias] = m[2];
       map[m[2]] = m[2];
     }
+    for (const g of groups) { // saved groups win
+      for (const t of g.tags) map[t] = g.name;
+      map[g.name] = g.name;
+    }
+    userGlossCache = map;
     return map;
   }
   // Only these built-in terms are swapped into running text: nouns that can't
@@ -175,7 +200,7 @@
   function canonicalTag(tag, pixivEn) {
     const direct = lookupTerm(tag, pixivEn);
     if (direct) return direct;
-    const m = tag.match(/^(.+?)\s*[（(]([^）)]+)[）)]$/);
+    const m = tag.match(/^(.+?)\s*[（(【]([^）)】]+)[）)】]$/);
     if (m) {
       const base = lookupTerm(m[1]);
       if (base) return base + ' (' + (lookupTerm(m[2]) || m[2]) + ')';
@@ -466,6 +491,61 @@
     return out;
   }
 
+  // Series ("compilations" on listings): the series' own description plus its episodes.
+  async function getSeries(sid) {
+    const key = 's' + sid;
+    const hit = novelCache[key];
+    if (hit && Date.now() - hit.t < TTL) return hit;
+    return enqueue(async () => {
+      const r = await fetch('/ajax/novel/series/' + sid, { credentials: 'include' });
+      const j = await r.json();
+      if (j.error) throw new Error(j.message || 'Pixiv returned an error');
+      const b = j.body;
+      learnFromAny(b);
+      const tags = (b.tags || []).map((t) => (typeof t === 'string'
+        ? { tag: t, en: null }
+        : { tag: t.tag, en: (t.translation && t.translation.en) || null }));
+      learnFromTags(tags);
+      let episodes = [];
+      try {
+        const r2 = await fetch('/ajax/novel/series_content/' + sid + '?limit=30&last_order=0&order_by=asc', { credentials: 'include' });
+        const j2 = await r2.json();
+        learnFromAny(j2.body);
+        const list = (j2.body && ((j2.body.page && j2.body.page.seriesContents) || j2.body.seriesContents)) || [];
+        episodes = list.map((e) => ({
+          id: String(e.id), title: e.title || '',
+          chars: e.textLength || e.characterCount || e.textCount || e.wordCount || 0,
+        }));
+      } catch (e) { /* fall back below */ }
+      if (!episodes.length) {
+        try {
+          const r3 = await fetch('/ajax/novel/series_titles/' + sid, { credentials: 'include' });
+          const j3 = await r3.json();
+          episodes = (j3.body || []).filter((e) => e.available !== false).map((e) => ({ id: String(e.id), title: e.title || '', chars: 0 }));
+        } catch (e) { /* no episode list */ }
+      }
+      const count = b.publishedContentCount || b.displaySeriesContentCount || b.total || episodes.length;
+      const data = {
+        t: Date.now(),
+        isSeries: true,
+        url: '/novel/series/' + sid,
+        title: b.title || '',
+        desc: htmlToText(b.caption || b.description || ''),
+        tags,
+        chars: b.publishedTotalCharacterCount || b.totalCharacterCount || b.publishedTotalWordCount || 0,
+        pages: 0,
+        count,
+        episodes,
+        isComp: false,
+        toc: null,
+        links: [],
+      };
+      novelCache[key] = data;
+      scheduleSave();
+      return data;
+    });
+  }
+
   async function getNovel(id) {
     const hit = novelCache[id];
     if (hit && Date.now() - hit.t < TTL) return hit;
@@ -504,57 +584,135 @@
   }
 
   // ---------------------------------------------------------------- styles
+  // Follow Pixiv's light / dark theme.
+  function updateTheme() {
+    const pick = (e) => e && getComputedStyle(e).backgroundColor;
+    let c = pick(document.body);
+    if (!c || /rgba\(0, 0, 0, 0\)|transparent/.test(c)) c = pick(document.documentElement);
+    const m = c && c.match(/\d+(\.\d+)?/g);
+    let dark;
+    if (m && !(m.length === 4 && Number(m[3]) === 0)) dark = (0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2]) < 110;
+    else dark = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.classList.toggle('pnp-dark', !!dark);
+  }
   const style = document.createElement('style');
   style.textContent = `
-  .pnp-panel{margin:6px 0 4px;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.11);
-    font-size:12px;line-height:1.55;color:inherit;width:100%;box-sizing:border-box;flex-basis:100%;grid-column:1/-1;text-align:left}
-  .pnp-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center;opacity:.85}
-  .pnp-badge{background:#0096fa;color:#fff;border-radius:4px;padding:0 6px;font-weight:600}
-  .pnp-badge.pnp-series{background:#7a5cff}
-  .pnp-desc{white-space:pre-wrap;max-height:10em;overflow:auto;margin-top:4px}
-  .pnp-panel details{margin-top:4px}
-  .pnp-panel summary{cursor:pointer;opacity:.85}
-  .pnp-orig{white-space:pre-wrap;opacity:.75;max-height:8em;overflow:auto}
+  :root{--pnp-bg:#fff;--pnp-surface:#f5f5f5;--pnp-surface2:#e8e8e8;--pnp-text:#1f1f1f;--pnp-sub:#858585;
+    --pnp-tag:#3d7699;--pnp-accent:#0096fa;--pnp-accent-hover:#0080d5;--pnp-line:rgba(0,0,0,.08);--pnp-shadow:0 4px 24px rgba(0,0,0,.16)}
+  :root.pnp-dark{--pnp-bg:#1f1f1f;--pnp-surface:#2a2a2a;--pnp-surface2:#3a3a3a;--pnp-text:#f5f5f5;--pnp-sub:#999;
+    --pnp-tag:#6c9fd4;--pnp-line:rgba(255,255,255,.08);--pnp-shadow:0 4px 24px rgba(0,0,0,.6)}
+
+  /* info under cards */
+  .pnp-panel{margin:10px 0 6px;padding:12px 14px;border-radius:8px;background:var(--pnp-surface);color:var(--pnp-text);
+    font-size:13px;line-height:1.6;width:100%;box-sizing:border-box;flex-basis:100%;grid-column:1/-1;text-align:left;
+    font-family:inherit}
+  .pnp-title{margin-bottom:4px}
+  .pnp-title a{color:var(--pnp-text);font-weight:700;font-size:14px;text-decoration:none;word-break:break-word}
+  .pnp-title a:hover{text-decoration:underline}
+  .pnp-title-tr{font-weight:700;color:var(--pnp-text)}
+  .pnp-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:var(--pnp-sub);font-size:12px}
+  .pnp-badge{background:var(--pnp-accent);color:#fff;border-radius:999px;padding:0 8px;font-weight:700;font-size:11px;line-height:18px}
+  .pnp-badge.pnp-series{background:var(--pnp-surface2);color:var(--pnp-text)}
+  .pnp-desc{white-space:pre-wrap;max-height:12em;overflow:auto;margin-top:6px;color:var(--pnp-text)}
+  .pnp-panel details{margin-top:6px}
+  .pnp-panel summary{cursor:pointer;color:var(--pnp-sub);font-size:12px;list-style-position:inside}
+  .pnp-panel summary:hover{color:var(--pnp-text)}
+  .pnp-orig{white-space:pre-wrap;color:var(--pnp-sub);max-height:8em;overflow:auto}
   .pnp-toc ol{margin:4px 0 0 20px;padding:0}
-  .pnp-size{opacity:.55;margin-left:6px}
-  .pnp-sub{opacity:.65;margin-left:6px}
-  .pnp-tag-en{opacity:.75;font-size:.92em;margin-left:3px}
+  .pnp-size{color:var(--pnp-sub);margin-left:6px;font-size:12px}
+  .pnp-sub{color:var(--pnp-sub);margin-left:6px}
+  .pnp-tags{margin-top:6px;display:flex;flex-wrap:wrap;gap:2px 12px;color:var(--pnp-tag)}
+  .pnp-tag-en{color:var(--pnp-sub);font-size:.92em;margin-left:4px;font-weight:400}
   .pnp-mt{font-style:italic}
   .pnp-dup{opacity:.4}
-  .pnp-alias{opacity:.55;font-size:.9em;margin-left:4px}
+  .pnp-alias{color:var(--pnp-sub);font-size:.9em;margin-left:4px}
   .pnp-alias::before{content:'= '}
-  .pnp-tags{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 10px}
-  .pnp-btn{cursor:pointer;border:1px solid rgba(127,127,127,.4);background:transparent;color:inherit;border-radius:4px;
-    padding:0 6px;font-size:11px;line-height:18px}
-  .pnp-gear{margin-left:auto}
-  .pnp-err{color:#e0413a}
-  .pnp-title{font-weight:700;margin-bottom:2px}
-  .pnp-title a{color:inherit;word-break:break-word}
-  .pnp-title-tr{font-weight:600;opacity:.9}
-  .pnp-links{max-height:420px;overflow:auto}
-  .pnp-subpanel{margin:6px 0 0;background:rgba(127,127,127,.09);border-left:3px solid #0096fa}
-  .pnp-pop{position:fixed;z-index:2147483000;width:420px;max-width:90vw;box-shadow:0 6px 24px rgba(0,0,0,.35);border-radius:8px}
-  .pnp-pop .pnp-panel{margin:0}
-  .pnp-modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:2147483600;display:flex;align-items:center;justify-content:center}
-  .pnp-modal{background:#fff;color:#111;border-radius:10px;padding:16px 18px;width:560px;max-width:92vw;font-size:13px;line-height:1.5}
-  .pnp-modal h3{margin:0 0 10px;font-size:15px}
-  .pnp-modal label{display:block;margin:8px 0}
-  .pnp-modal textarea{width:100%;height:180px;box-sizing:border-box;font-family:monospace;font-size:12px}
-  .pnp-modal .pnp-row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
-  .pnp-modal .pnp-btn{font-size:13px;line-height:26px;padding:0 12px;border-color:#999}
-  .pnp-note{opacity:.7;font-size:12px}
-  .pnp-search-in{width:100%;box-sizing:border-box;font-size:14px;padding:6px;margin:8px 0 4px}
-  .pnp-modal .pnp-search-q{height:90px}
-  .pnp-fams{margin-bottom:8px}
-  .pnp-add{cursor:pointer;border:1px solid rgba(127,127,127,.5);background:transparent;color:inherit;border-radius:50%;
-    width:16px;height:16px;line-height:13px;font-size:12px;padding:0;margin:0 4px 0 2px;vertical-align:middle;opacity:.55}
-  .pnp-add:hover{opacity:1;border-color:#0096fa;color:#0096fa}
-  .pnp-addmenu{position:fixed;z-index:2147483500;display:flex;flex-direction:column;gap:5px;padding:10px;border-radius:8px;
-    box-shadow:0 6px 24px rgba(0,0,0,.35);width:280px;font-size:12px}
-  .pnp-addmenu .pnp-btn{text-align:left;line-height:22px;font-size:12px}
-  .pnp-addmenu-h{font-weight:700}
-  .pnp-search-btn{position:fixed;right:14px;bottom:14px;z-index:2147483000;background:#0096fa;color:#fff;border:none;
-    font-size:12px;line-height:28px;padding:0 12px;border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.3)}
+  .pnp-err{color:#ff4060}
+  .pnp-links{max-height:480px;overflow:auto}
+  .pnp-subpanel{margin:8px 0 0;background:var(--pnp-bg);border:1px solid var(--pnp-line)}
+  .pnp-subpanel .pnp-gear{display:none}
+
+  /* buttons: Pixiv's pills */
+  .pnp-btn{cursor:pointer;border:none;background:var(--pnp-surface2);color:var(--pnp-text);border-radius:999px;
+    padding:0 12px;font-size:12px;font-weight:700;line-height:24px;font-family:inherit;white-space:nowrap}
+  .pnp-btn:hover{filter:brightness(.95)}
+  :root.pnp-dark .pnp-btn:hover{filter:brightness(1.2)}
+  .pnp-btn:disabled{opacity:.5;cursor:default}
+  .pnp-primary,.pnp-modal .pnp-primary{background:var(--pnp-accent);color:#fff}
+  .pnp-primary:hover{background:var(--pnp-accent-hover);filter:none}
+  .pnp-gear{margin-left:auto;background:transparent;color:var(--pnp-sub);padding:0 6px}
+
+  /* hover popup */
+  .pnp-pop{position:fixed;z-index:2147483000;width:440px;max-width:90vw;box-shadow:var(--pnp-shadow);border-radius:12px;
+    background:var(--pnp-bg) !important;color:var(--pnp-text) !important}
+  .pnp-pop .pnp-panel{margin:0;background:var(--pnp-bg)}
+
+  /* dialogs */
+  .pnp-modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:2147483600;display:flex;align-items:center;justify-content:center}
+  .pnp-modal-top{z-index:2147483700}
+  .pnp-modal{background:var(--pnp-bg);color:var(--pnp-text);border-radius:16px;padding:24px;width:620px;max-width:92vw;
+    max-height:90vh;overflow:auto;font-size:13px;line-height:1.6;box-shadow:var(--pnp-shadow);box-sizing:border-box}
+  .pnp-modal h3{margin:0 0 12px;font-size:20px;font-weight:700}
+  .pnp-modal label{display:block;margin:10px 0}
+  .pnp-modal input:not([type=checkbox]),.pnp-modal textarea,.pnp-modal select{background:var(--pnp-surface);color:var(--pnp-text);
+    border:2px solid transparent;border-radius:8px;padding:6px 10px;font-size:13px;font-family:inherit;outline:none;box-sizing:border-box}
+  .pnp-modal input:focus,.pnp-modal textarea:focus,.pnp-modal select:focus{border-color:var(--pnp-accent)}
+  .pnp-modal textarea{width:100%;height:180px;font-family:inherit;resize:vertical}
+  .pnp-modal .pnp-row{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:16px;flex-wrap:wrap}
+  .pnp-modal .pnp-btn{font-size:13px;line-height:36px;padding:0 20px}
+  .pnp-modal summary{cursor:pointer;font-weight:700;margin:6px 0}
+  .pnp-note{color:var(--pnp-sub);font-size:12px}
+  .pnp-search-in{width:100%;font-size:14px;margin:8px 0 4px}
+  .pnp-modal .pnp-search-q{height:96px;margin-top:4px}
+  .pnp-chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;align-items:center}
+  .pnp-chip{display:inline-flex;background:var(--pnp-surface);border-radius:999px;overflow:hidden}
+  .pnp-chip button{border:none;background:transparent;color:var(--pnp-tag);cursor:pointer;font-size:13px;font-weight:700;
+    line-height:30px;padding:0 12px;font-family:inherit}
+  .pnp-chip .pnp-chip-neg{color:var(--pnp-sub);padding:0 10px 0 4px}
+  .pnp-chip button:hover{background:var(--pnp-surface2)}
+  .pnp-chip .pnp-chip-neg:hover{color:#ff4060}
+  .pnp-chips .pnp-btn{line-height:30px;padding:0 14px}
+  .pnp-addmenu-row{display:flex;gap:8px;align-items:center}
+  .pnp-glist{max-height:50vh;overflow:auto;margin:10px 0}
+  .pnp-grow{display:flex;gap:6px;margin:6px 0;align-items:center}
+  .pnp-gname{width:140px;font-weight:700}
+  .pnp-gtags{flex:1}
+  .pnp-gadd{width:150px}
+  .pnp-batch{margin:14px 0 0;padding-top:10px;border-top:1px solid var(--pnp-line)}
+  .pnp-modal .pnp-batch-ta{height:96px}
+  .pnp-batch .pnp-primary{margin-top:8px}
+
+  /* suggestions */
+  .pnp-sugwrap{position:relative;flex:1}
+  .pnp-sugwrap > input{width:100%}
+  .pnp-sug{position:absolute;left:0;right:0;top:calc(100% + 2px);z-index:5;background:var(--pnp-bg);color:var(--pnp-text);
+    border-radius:8px;box-shadow:var(--pnp-shadow);max-height:280px;overflow:auto;min-width:240px;padding:4px 0}
+  .pnp-sug-item{padding:6px 12px;cursor:pointer;display:flex;gap:10px;justify-content:space-between}
+  .pnp-sug-item:hover,.pnp-sug-hi{background:var(--pnp-surface)}
+  .pnp-sug-en{color:var(--pnp-sub);font-size:12px}
+
+  /* "+" next to tags on search pages, and its menu */
+  .pnp-add{cursor:pointer;border:none;background:var(--pnp-surface2);color:var(--pnp-sub);border-radius:50%;
+    width:18px;height:18px;line-height:18px;font-size:13px;font-weight:700;padding:0;margin:0 6px 0 3px;vertical-align:middle}
+  .pnp-add:hover{background:var(--pnp-accent);color:#fff}
+  .pnp-addmenu{position:fixed;z-index:2147483500;display:flex;flex-direction:column;gap:6px;padding:14px;border-radius:12px;
+    box-shadow:var(--pnp-shadow);width:300px;font-size:13px;background:var(--pnp-bg) !important;color:var(--pnp-text) !important}
+  .pnp-addmenu .pnp-btn{text-align:left;line-height:30px}
+  .pnp-addmenu select{flex:1;background:var(--pnp-surface);color:var(--pnp-text);border:none;border-radius:8px;padding:6px 8px;font-family:inherit}
+  .pnp-addmenu-h{font-weight:700;font-size:14px}
+
+  /* floating buttons and batch bar */
+  .pnp-search-btn{position:fixed;right:16px;bottom:16px;z-index:2147483000;background:var(--pnp-accent);color:#fff;
+    line-height:40px;padding:0 20px;font-size:14px;box-shadow:var(--pnp-shadow)}
+  .pnp-search-btn:hover{background:var(--pnp-accent-hover);filter:none}
+  .pnp-batchbar{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:2147482900;display:flex;gap:6px;align-items:center;
+    background:var(--pnp-bg);color:var(--pnp-text);padding:8px 12px;border-radius:999px;box-shadow:var(--pnp-shadow);font-size:13px;
+    max-width:70vw;overflow-x:auto}
+  .pnp-batchbar .pnp-btn{line-height:28px;text-decoration:none}
+  .pnp-bitem{padding:0 12px;line-height:28px;border-radius:999px;color:var(--pnp-text);text-decoration:none;white-space:nowrap;font-weight:700}
+  .pnp-bitem:hover{background:var(--pnp-surface)}
+  .pnp-bcur,.pnp-bcur:hover{background:var(--pnp-accent);color:#fff}
+  .pnp-off{opacity:.3;pointer-events:none}
   `;
   document.head.appendChild(style);
 
@@ -567,6 +725,9 @@
   };
   const kfmt = (n) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n));
   const idFrom = (href) => { const m = String(href).match(/novel\/show\.php\?id=(\d+)/); return m ? m[1] : null; };
+  const seriesFrom = (href) => { const m = String(href).match(/\/novel\/series\/(\d+)/); return m ? m[1] : null; };
+  const NOVEL_SEL = 'a[href*="novel/show.php?id="]';
+  const SERIES_SEL = 'a[href*="/novel/series/"]';
   const tagFromHref = (href) => {
     const m = String(href).match(/\/tags\/([^/?#]+)/);
     try { return m ? decodeURIComponent(m[1]) : null; } catch (e) { return null; }
@@ -578,8 +739,9 @@
     const meta = el('div', 'pnp-meta');
     if (data.links && data.links.length >= 3) meta.appendChild(el('span', 'pnp-badge', 'List of ' + data.links.length + ' novels'));
     else if (data.isComp) meta.appendChild(el('span', 'pnp-badge', 'Compilation'));
-    if (data.series) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Series'));
-    meta.appendChild(el('span', null, kfmt(data.chars) + ' chars' + (data.pages > 1 ? ' · ' + data.pages + ' pages' : '')));
+    if (data.isSeries) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Series · ' + data.count + ' episode' + (data.count === 1 ? '' : 's')));
+    else if (data.series) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Part of a series'));
+    if (data.chars) meta.appendChild(el('span', null, kfmt(data.chars) + ' chars' + (data.pages > 1 ? ' · ' + data.pages + ' pages' : '')));
     const trBtn = el('button', 'pnp-btn', 'Translate');
     const gear = el('button', 'pnp-btn pnp-gear', '⚙');
     gear.title = 'Pixiv Novel Peek settings';
@@ -596,7 +758,7 @@
     if (cardTitle) cardTitle.title = data.title; // hover the card title for the full text
     if (!cardTitle || isTruncated(cardTitle)) {
       const a = el('a', null, data.title);
-      a.href = '/novel/show.php?id=' + data.id;
+      a.href = data.url || '/novel/show.php?id=' + data.id;
       a.target = '_blank';
       h.appendChild(a);
     }
@@ -630,21 +792,28 @@
       panel.appendChild(toc);
     }
 
+    if (data.episodes && data.episodes.length) {
+      const box = el('details', 'pnp-links pnp-episodes');
+      const more = data.count > data.episodes.length ? ' (first ' + data.episodes.length + ' of ' + data.count + ')' : '';
+      box.appendChild(el('summary', null, 'Episodes — ' + data.episodes.length + more + ', each shown separately'));
+      data.episodes.forEach((ep, i) => {
+        const sub = el('div', 'pnp-panel pnp-subpanel');
+        sub.textContent = '#' + (i + 1) + ' ' + ep.title + (ep.chars ? ' · ' + kfmt(ep.chars) + ' chars' : '');
+        sub.dataset.pnpLazy = ep.id;
+        lazyIO.observe(sub);
+        box.appendChild(sub);
+      });
+      panel.appendChild(box);
+    }
+
     if (data.links && data.links.length) {
       const box = el('details', 'pnp-links');
       box.appendChild(el('summary', null, 'Linked novels — ' + data.links.length + ' (each shown separately)'));
       for (const l of data.links) {
         const sub = el('div', 'pnp-panel pnp-subpanel');
-        if (l.series) {
-          const a = el('a', null, 'Series ' + l.id + (l.label ? ' — ' + l.label : ''));
-          a.href = '/novel/series/' + l.id;
-          a.target = '_blank';
-          sub.appendChild(a);
-        } else {
-          sub.textContent = l.label || ('Novel ' + l.id);
-          sub.dataset.pnpLazy = l.id;
-          lazyIO.observe(sub);
-        }
+        sub.textContent = l.label || ((l.series ? 'Series ' : 'Novel ') + l.id);
+        sub.dataset.pnpLazy = (l.series ? 's' : '') + l.id;
+        lazyIO.observe(sub);
         box.appendChild(sub);
       }
       if (data.links.length >= 3) box.open = !root || box.open;
@@ -773,20 +942,28 @@
 
   function loadInto(panel, id, root) {
     panel.textContent = 'Loading…';
-    getNovel(id).then(
+    const key = String(id);
+    (key.startsWith('s') ? getSeries(key.slice(1)) : getNovel(key)).then(
       (data) => renderPanel(panel, Object.assign({ id }, data), root),
       (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + (e.message || e))); }
     );
   }
 
   // ---------------------------------------------------------------- card discovery
-  function findCardRoot(a) {
+  function findCardRoot(a, isSeries) {
     let best = a.parentElement;
     let node = a;
     for (let i = 0; i < 10 && node.parentElement && node.parentElement !== document.body; i++) {
       const p = node.parentElement;
-      const ids = new Set([...p.querySelectorAll('a[href*="novel/show.php?id="]')].map((x) => idFrom(x.href)));
-      if (ids.size > 1) break;
+      if (isSeries) {
+        // a series card ends where another series or any single novel begins
+        if (p.querySelector(NOVEL_SEL)) break;
+        const sids = new Set([...p.querySelectorAll(SERIES_SEL)].map((x) => seriesFrom(x.href)));
+        if (sids.size > 1) break;
+      } else {
+        const ids = new Set([...p.querySelectorAll(NOVEL_SEL)].map((x) => idFrom(x.href)));
+        if (ids.size > 1) break;
+      }
       best = p;
       node = p;
       if (p.tagName === 'LI') break;
@@ -810,9 +987,6 @@
   function showPop(root, id) {
     hidePop();
     pop = el('div', 'pnp-pop');
-    const bg = getComputedStyle(document.body).backgroundColor;
-    pop.style.background = (!bg || bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent') ? '#fff' : bg;
-    pop.style.color = getComputedStyle(document.body).color;
     const panel = el('div', 'pnp-panel');
     pop.appendChild(panel);
     document.body.appendChild(pop);
@@ -829,13 +1003,29 @@
 
   const currentId = () => (location.pathname.startsWith('/novel/show.php') ? new URLSearchParams(location.search).get('id') : null);
 
+  const currentSeries = () => { const m = location.pathname.match(/^\/novel\/series\/(\d+)/); return m ? m[1] : null; };
+
   function scan() {
+    updateTheme();
     const here = currentId();
-    for (const a of document.querySelectorAll('a[href*="novel/show.php?id="]')) {
-      if (a.closest('.pnp-panel, .pnp-pop, .pnp-modal-bg')) continue;
-      const id = idFrom(a.href);
-      if (!id || id === here) continue;
-      const root = findCardRoot(a);
+    const hereSeries = currentSeries();
+    const anchors = [...document.querySelectorAll(NOVEL_SEL)].map((a) => [a, false])
+      .concat([...document.querySelectorAll(SERIES_SEL)].map((a) => [a, true]));
+    for (const [a, isSeries] of anchors) {
+      if (a.closest('.pnp-panel, .pnp-pop, .pnp-modal-bg, .pnp-batchbar')) continue;
+      let id;
+      if (isSeries) {
+        const sid = seriesFrom(a.href);
+        if (!sid || sid === hereSeries) continue;
+        // the "series" link inside a single novel's card belongs to that card
+        const owner = a.closest('[data-pnp-id]');
+        if (owner && !owner.dataset.pnpId.startsWith('s')) continue;
+        id = 's' + sid;
+      } else {
+        id = idFrom(a.href);
+        if (!id || id === here) continue;
+      }
+      const root = findCardRoot(a, isSeries);
       if (!root || root === document.documentElement) continue;
       if (root.dataset.pnpId === id && (root.querySelector(':scope > .pnp-panel') || root.dataset.pnpHover)) continue;
       // a card React reused for a different novel: clean up
@@ -974,7 +1164,7 @@
     const row = el('div', 'pnp-row');
     const clear = el('button', 'pnp-btn', 'Clear cache');
     const cancel = el('button', 'pnp-btn', 'Cancel');
-    const save = el('button', 'pnp-btn', 'Save');
+    const save = el('button', 'pnp-btn pnp-primary', 'Save');
     row.append(clear, cancel, save);
     m.appendChild(row);
 
@@ -992,6 +1182,7 @@
       settings.autoTranslate = auto.checked;
       settings.glossary = ta.value;
       saveSettings();
+      userGlossCache = null;
       close();
       rerenderAll();
     });
@@ -1031,82 +1222,272 @@
     return parts.join(' ');
   }
 
+  // Search composer: build the query from saved groups and typed names,
+  // check or edit it, then send it to Pixiv's search.
+  function groupBlock(g, neg) {
+    const tags = [...new Map(g.tags.map((t) => [t.replace(/\s+/g, '').toLowerCase(), t.replace(/\s+/g, '')])).values()];
+    if (neg) return tags.map((t) => '-' + t).join(' ');
+    return tags.length > 1 ? '(' + tags.join(' OR ') + ')' : tags[0];
+  }
+  function insertAtCursor(ta, text) {
+    const a = ta.selectionStart != null ? ta.selectionStart : ta.value.length;
+    const b = ta.selectionEnd != null ? ta.selectionEnd : a;
+    const before = ta.value.slice(0, a).replace(/\s*$/, '');
+    const after = ta.value.slice(b).replace(/^\s*/, '');
+    ta.value = (before ? before + ' ' : '') + text + (after ? ' ' + after : '');
+    const pos = (before ? before.length + 1 : 0) + text.length;
+    ta.focus();
+    ta.setSelectionRange(pos, pos);
+  }
+
+  // Pixiv's own search-box suggestions. They match English and romaji too,
+  // so typing "yixuan" finds 仪玄 / イーシェン.
+  async function pixivSuggest(word) {
+    const r = await fetch('/rpc/cps.php?keyword=' + encodeURIComponent(word) + '&lang=en', { credentials: 'include' });
+    const j = await r.json();
+    const out = [];
+    for (const c of (j.candidates || [])) {
+      const tag = c.tag_name || c.tag;
+      if (!tag) continue;
+      const en = c.tag_translation || (c.translation && c.translation.en) || '';
+      out.push({ tag, en, count: Number(c.access_count) || 0 });
+    }
+    learnFromTags(out.filter((x) => x.en && !CJK.test(x.en)).map((x) => ({ tag: x.tag, en: x.en })));
+    return out.slice(0, 12);
+  }
+  function attachSuggest(input, onPick) {
+    const wrap = el('div', 'pnp-sugwrap');
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    const box = el('div', 'pnp-sug');
+    box.style.display = 'none';
+    wrap.appendChild(box);
+    let items = [];
+    let hi = -1;
+    let timer = null;
+    let seq = 0;
+    const hide = () => { box.style.display = 'none'; hi = -1; };
+    const paint = () => [...box.children].forEach((c, i) => c.classList.toggle('pnp-sug-hi', i === hi));
+    const pick = (it) => { hide(); onPick(it.tag, it); };
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      const v = input.value.trim();
+      if (v.length < 1) { hide(); return; }
+      timer = setTimeout(async () => {
+        const my = ++seq;
+        let res = [];
+        try { res = await pixivSuggest(v); } catch (e) { res = []; }
+        if (my !== seq) return;
+        // your groups first
+        const low = v.toLowerCase();
+        const mine = groups.filter((g) => g.name.toLowerCase().includes(low) || g.tags.some((t) => t.toLowerCase().includes(low)))
+          .map((g) => ({ tag: g.name, en: 'saved group · ' + g.tags.length + ' tags', group: g }));
+        items = mine.concat(res);
+        box.textContent = '';
+        items.forEach((it) => {
+          const row = el('div', 'pnp-sug-item');
+          row.appendChild(el('span', null, it.tag));
+          const en = it.en || canonicalTag(it.tag) || '';
+          if (en && en !== it.tag) row.appendChild(el('span', 'pnp-sug-en', en));
+          row.addEventListener('mousedown', (e) => { e.preventDefault(); pick(it); });
+          box.appendChild(row);
+        });
+        hi = -1;
+        box.style.display = items.length ? '' : 'none';
+      }, 250);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (box.style.display === 'none') return;
+      if (e.key === 'ArrowDown') { hi = Math.min(items.length - 1, hi + 1); paint(); e.preventDefault(); }
+      else if (e.key === 'ArrowUp') { hi = Math.max(-1, hi - 1); paint(); e.preventDefault(); }
+      else if (e.key === 'Enter' && hi >= 0) { e.preventDefault(); e.stopImmediatePropagation(); pick(items[hi]); }
+      else if (e.key === 'Escape') hide();
+    });
+    input.addEventListener('blur', () => setTimeout(hide, 150));
+  }
+
+  // A line of the batch list, or a typed name: saved group > known aliases
+  function expandTerm(line) {
+    const v = line.trim();
+    const g = groups.find((x) => x.name.toLowerCase() === v.toLowerCase());
+    if (g) return groupBlock(g, false);
+    if (/[()]|\sOR\s/.test(v)) return v; // already a query
+    return buildQuery(v);
+  }
+  const normQ = (q) => q.replace(/\s+/g, ' ').trim();
+  const searchUrl = (query, where) => '/tags/' + encodeURIComponent(query) + (where ? '/' + where : '');
+
   function openSearch() {
     if (document.querySelector('.pnp-modal-bg')) return;
     const bg = el('div', 'pnp-modal-bg');
     const m = el('div', 'pnp-modal');
     bg.appendChild(m);
-    m.appendChild(el('h3', null, 'Alias search'));
-    m.appendChild(el('div', null, 'Names to search for, separated by commas. Each name matches any of its aliases; ' +
-      'every name must match. Put - in front of a name to exclude it. Example: Yixuan, ZZZ, -BL'));
+    m.appendChild(el('h3', null, 'Search'));
+
+    m.appendChild(el('div', 'pnp-note', 'Click a group to add it to the query (every tag in it, joined with OR). Click − to exclude it instead.'));
+    const chips = el('div', 'pnp-chips');
+    m.appendChild(chips);
+    const q = el('textarea', 'pnp-search-q');
+
+    const renderChips = () => {
+      chips.textContent = '';
+      for (const g of groups) {
+        const c = el('span', 'pnp-chip');
+        const add = el('button', 'pnp-chip-add', g.name);
+        add.title = g.tags.join(' · ');
+        add.addEventListener('click', () => insertAtCursor(q, groupBlock(g, false)));
+        const neg = el('button', 'pnp-chip-neg', '−');
+        neg.title = 'Exclude ' + g.name;
+        neg.addEventListener('click', () => insertAtCursor(q, groupBlock(g, true)));
+        c.append(add, neg);
+        chips.appendChild(c);
+      }
+      const manage = el('button', 'pnp-btn', 'Edit groups…');
+      manage.addEventListener('click', () => openGroups(renderChips));
+      chips.appendChild(manage);
+    };
+    renderChips();
+
+    const nameRow = el('div', 'pnp-addmenu-row');
     const inp = el('input', 'pnp-search-in');
     inp.type = 'text';
-    inp.value = GM_getValue('lastSearch', '');
-    m.appendChild(inp);
-    const fam = el('div', 'pnp-note pnp-fams');
-    m.appendChild(fam);
-    m.appendChild(el('div', null, 'Pixiv query (you can edit it):'));
-    const q = el('textarea', 'pnp-search-q');
+    inp.placeholder = 'Type a name in English, romaji or anything; pick a suggestion or press Add';
+    const addName = el('button', 'pnp-btn', 'Add');
+    nameRow.append(inp, addName);
+    m.appendChild(nameRow);
+    const doAddName = () => {
+      const v = inp.value.trim();
+      if (!v) return;
+      insertAtCursor(q, expandTerm(v));
+      inp.value = '';
+    };
+    // picking a suggestion adds that tag together with every alias already known for it
+    attachSuggest(inp, (tag, it) => { insertAtCursor(q, it.group ? groupBlock(it.group, false) : expandTerm(tag)); inp.value = ''; });
+    addName.addEventListener('click', doAddName);
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doAddName(); } });
+
+    m.appendChild(el('div', null, 'Query that will be sent to Pixiv (edit freely; a space means AND):'));
+    const cur = currentSearch();
+    q.value = cur ? cur.query : GM_getValue('lastQuery', '');
     m.appendChild(q);
+
+    // batch: the query above + each line, as separate searches
+    const batch = el('details', 'pnp-batch');
+    batch.appendChild(el('summary', null, 'Batch: the query above + each of these, as separate searches'));
+    const bta = el('textarea', 'pnp-batch-ta');
+    bta.placeholder = 'One per line: a saved group name, a tag, or a name\ne.g.\nRobin\n水着\nZZZ';
+    bta.value = GM_getValue('batchLines', '');
+    const binp = el('input', 'pnp-search-in');
+    binp.placeholder = 'Add a line: type and pick a suggestion';
+    const bprev = el('div', 'pnp-note pnp-batch-prev');
+    const bgo = el('button', 'pnp-btn pnp-primary', 'Run batch');
+    batch.append(bta, binp, bprev, bgo);
+    m.appendChild(batch);
+    attachSuggest(binp, (tag, it) => {
+      bta.value = bta.value.replace(/\s*$/, '') + (bta.value.trim() ? '\n' : '') + (it.group ? it.group.name : tag);
+      binp.value = '';
+      paintBatch();
+    });
+    const batchQueries = () => bta.value.split('\n').map((l) => l.trim()).filter(Boolean)
+      .map((l) => ({ label: l, query: normQ(q.value + ' ' + expandTerm(l)) }));
+    const paintBatch = () => {
+      const bq = batchQueries();
+      bprev.textContent = bq.length ? bq.length + ' searches. First: ' + bq[0].query : '';
+    };
+    bta.addEventListener('input', paintBatch);
+    q.addEventListener('input', paintBatch);
+    paintBatch();
+
     const row = el('div', 'pnp-row');
-    const cancel = el('button', 'pnp-btn', 'Cancel');
+    const clearB = el('button', 'pnp-btn', 'Clear');
     const where = el('select');
     for (const [v, t] of [['novels', 'Novels'], ['artworks', 'Illustrations & manga'], ['', 'Everything']]) {
       const o = el('option', null, t);
       o.value = v;
-      if (GM_getValue('searchWhere', 'novels') === v) o.selected = true;
+      const want = cur ? cur.section.replace('/', '') : GM_getValue('searchWhere', 'novels');
+      if (want === v) o.selected = true;
       where.appendChild(o);
     }
-    const more = el('button', 'pnp-btn', 'Find more aliases');
-    more.title = 'Ask Pixiv which related tags translate to the same name';
-    const go = el('button', 'pnp-btn', 'Search');
-    row.append(more, where, cancel, go);
+    const cancel = el('button', 'pnp-btn', 'Cancel');
+    const go = el('button', 'pnp-btn pnp-primary', 'Search');
+    row.append(clearB, where, cancel, go);
     m.appendChild(row);
 
-    const update = () => {
-      q.value = buildQuery(inp.value);
-      fam.textContent = inp.value.split(/[,，、+]/).map((x) => x.trim()).filter(Boolean).map((f) => {
-        const neg = f.startsWith('-');
-        const r = aliasesFor(neg ? f.slice(1) : f);
-        return (neg ? 'not ' : '') + r.canon + ': ' + r.aliases.length + ' tag' + (r.aliases.length === 1 ? '' : 's');
-      }).join('  ·  ');
-    };
-    inp.addEventListener('input', update);
-    update();
     const close = () => bg.remove();
     bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
     cancel.addEventListener('click', close);
-    const run = () => {
-      const query = q.value.trim();
+    clearB.addEventListener('click', () => { q.value = ''; q.focus(); });
+    bgo.addEventListener('click', () => {
+      const bq = batchQueries();
+      if (!bq.length) return;
+      GM_setValue('batchLines', bta.value);
+      GM_setValue('lastQuery', normQ(q.value));
+      GM_setValue('batch', { items: bq, where: where.value });
+      location.href = searchUrl(bq[0].query, where.value);
+    });
+    go.addEventListener('click', () => {
+      const query = q.value.replace(/\s+/g, ' ').trim();
       if (!query) return;
-      GM_setValue('lastSearch', inp.value);
+      GM_setValue('lastQuery', query);
       GM_setValue('searchWhere', where.value);
       location.href = '/tags/' + encodeURIComponent(query) + (where.value ? '/' + where.value : '');
-    };
-    go.addEventListener('click', run);
-    more.addEventListener('click', async () => {
-      more.disabled = true;
-      more.textContent = 'Asking Pixiv…';
-      const families = inp.value.split(/[,，、+]/).map((x) => x.replace(/^-/, '').trim()).filter(Boolean);
-      for (const f of families) {
-        // look up the family's CJK spellings; their search data lists related tags with translations
-        const probes = aliasesFor(f).aliases.filter((a) => CJK.test(a)).slice(0, 3);
-        if (!probes.length) probes.push(f);
-        for (const probe of probes) {
-          try {
-            const r = await enqueue(() => fetch('/ajax/search/novels/' + encodeURIComponent(probe) +
-              '?word=' + encodeURIComponent(probe) + '&order=date_d&mode=all&p=1&s_mode=s_tag', { credentials: 'include' }));
-            learnFromAny(await r.json());
-          } catch (e) { /* keep going */ }
-        }
-      }
-      more.disabled = false;
-      more.textContent = 'Find more aliases';
-      update();
     });
-    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
     document.body.appendChild(bg);
-    inp.focus();
+    q.focus();
+  }
+
+  // Groups manager: one row per group, tags separated by |
+  function openGroups(onDone) {
+    const bg = el('div', 'pnp-modal-bg pnp-modal-top');
+    const m = el('div', 'pnp-modal');
+    bg.appendChild(m);
+    m.appendChild(el('h3', null, 'Saved groups'));
+    m.appendChild(el('div', 'pnp-note', 'Each group is one character, game or theme, with every tag that means it, separated by |. ' +
+      'Groups are used for search, and their tags are merged under the group name across Pixiv.'));
+    const list = el('div', 'pnp-glist');
+    m.appendChild(list);
+    const rows = [];
+    const addRow = (g) => {
+      const r = el('div', 'pnp-grow');
+      const name = el('input', 'pnp-gname');
+      name.value = g.name;
+      name.placeholder = 'Name';
+      const tags = el('input', 'pnp-gtags');
+      tags.value = g.tags.join(' | ');
+      tags.placeholder = 'tag | tag | tag';
+      const add = el('input', 'pnp-gadd');
+      add.placeholder = '+ tag (suggestions)';
+      const del = el('button', 'pnp-btn', 'Delete');
+      del.addEventListener('click', () => { r.remove(); rows.splice(rows.indexOf(r), 1); });
+      r.append(name, tags, add, del);
+      attachSuggest(add, (tag) => {
+        const cur = tags.value.split(/\s*[|｜]\s*/).filter(Boolean);
+        if (!cur.includes(tag)) cur.push(tag);
+        tags.value = cur.join(' | ');
+        add.value = '';
+      });
+      r._get = () => ({ name: name.value.trim(), tags: tags.value.split(/\s*[|｜]\s*/).map((x) => x.trim()).filter(Boolean) });
+      rows.push(r);
+      list.appendChild(r);
+      return name;
+    };
+    groups.forEach(addRow);
+    const row = el('div', 'pnp-row');
+    const newB = el('button', 'pnp-btn', 'New group');
+    newB.addEventListener('click', () => addRow({ name: '', tags: [] }).focus());
+    const cancel = el('button', 'pnp-btn', 'Cancel');
+    const save = el('button', 'pnp-btn pnp-primary', 'Save');
+    row.append(newB, cancel, save);
+    m.appendChild(row);
+    const close = () => bg.remove();
+    cancel.addEventListener('click', close);
+    save.addEventListener('click', () => {
+      groups = rows.map((r) => r._get());
+      saveGroups();
+      close();
+      if (onDone) onDone();
+    });
+    document.body.appendChild(bg);
   }
 
   // ---------------------------------------------------------------- "+" on search pages
@@ -1141,14 +1522,9 @@
   function goSearch(query, section) {
     location.href = '/tags/' + encodeURIComponent(query) + (section || '') + location.search;
   }
-  function rememberAlias(tag, fam) {
-    const canon = canonicalTag(fam.terms[0]) || fam.terms.find((t) => !CJK.test(t)) || fam.terms[0];
-    if (canonicalTag(tag) === canon) return;
-    settings.glossary = settings.glossary.replace(/\s*$/, '') + '\n' + tag + ' = ' + canon;
-    settings.glossaryVer++;
-    saveSettings();
-    glossaryList = null;
-    normIndex = null;
+  function addTagToGroup(tag, g) {
+    if (!g.tags.some((t) => t.toLowerCase() === tag.toLowerCase())) g.tags.push(tag);
+    saveGroups();
   }
 
   let addMenu = null;
@@ -1161,21 +1537,48 @@
     if (!cur) return;
     const fams = parseQuery(cur.query);
     addMenu = el('div', 'pnp-addmenu');
-    const bgc = getComputedStyle(document.body).backgroundColor;
-    addMenu.style.background = (!bgc || bgc === 'rgba(0, 0, 0, 0)') ? '#fff' : bgc;
-    addMenu.style.color = getComputedStyle(document.body).color;
     addMenu.appendChild(el('div', 'pnp-addmenu-h', tag));
-    const remLabel = el('label', 'pnp-note');
-    const rem = el('input');
-    rem.type = 'checkbox';
-    rem.checked = true;
-    remLabel.append(rem, document.createTextNode(' Remember as an alias (for alias search and merging)'));
+    // save to a group
+    addMenu.appendChild(el('div', 'pnp-note', 'Save to group:'));
+    const grow = el('div', 'pnp-addmenu-row');
+    const sel = el('select');
+    const already = groups.find((g) => g.tags.some((t) => t.toLowerCase() === tag.toLowerCase()));
+    for (const g of groups) {
+      const o = el('option', null, g.name + ' (' + g.tags.length + ')');
+      o.value = g.name;
+      sel.appendChild(o);
+    }
+    const nw = el('option', null, 'New group…');
+    nw.value = '__new__';
+    sel.appendChild(nw);
+    const guess = findGroupFor(fams.filter((f) => !f.neg).flatMap((f) => f.terms));
+    if (guess) sel.value = guess.name;
+    if (!groups.length) sel.value = '__new__';
+    const saveB = el('button', 'pnp-btn', 'Save');
+    grow.append(sel, saveB);
+    addMenu.appendChild(grow);
+    if (already) addMenu.appendChild(el('div', 'pnp-note', 'Already in: ' + already.name));
+    saveB.addEventListener('click', () => {
+      let g;
+      if (sel.value === '__new__') {
+        const name = prompt('Name for the new group:', canonicalTag(tag) || tag);
+        if (!name) return;
+        g = { name: name.trim(), tags: [] };
+        groups.push(g);
+      } else g = groups.find((x) => x.name === sel.value);
+      addTagToGroup(tag, g);
+      // if that group is part of this search, add the tag to the search too
+      const i = fams.findIndex((f) => !f.neg && findGroupFor(f.terms) === g);
+      if (i >= 0) { fams[i].terms.push(tag); goSearch(serializeQuery(fams), cur.section); }
+      else { saveB.textContent = 'Saved ✓'; saveB.disabled = true; }
+    });
+
+    addMenu.appendChild(el('div', 'pnp-note', 'This search only:'));
     fams.forEach((f, i) => {
       if (f.neg) return;
       const name = canonicalTag(f.terms[0]) || f.terms[0];
       const b = el('button', 'pnp-btn', 'OR with ' + name + (f.terms.length > 1 ? ' (' + f.terms.length + ' tags)' : ''));
       b.addEventListener('click', () => {
-        if (rem.checked) rememberAlias(tag, f);
         fams[i].terms.push(tag);
         goSearch(serializeQuery(fams), cur.section);
       });
@@ -1185,7 +1588,7 @@
     andBtn.addEventListener('click', () => { fams.push({ neg: false, terms: [tag] }); goSearch(serializeQuery(fams), cur.section); });
     const notBtn = el('button', 'pnp-btn', 'Exclude');
     notBtn.addEventListener('click', () => { fams.push({ neg: true, terms: [tag] }); goSearch(serializeQuery(fams), cur.section); });
-    addMenu.append(andBtn, notBtn, remLabel);
+    addMenu.append(andBtn, notBtn);
     document.body.appendChild(addMenu);
     const r = btn.getBoundingClientRect();
     addMenu.style.left = Math.min(r.left, window.innerWidth - 300) + 'px';
@@ -1212,10 +1615,43 @@
     .observe(document.body, { childList: true, subtree: true });
   scanAddButtons();
 
-  const searchBtn = el('button', 'pnp-btn pnp-search-btn', 'Alias search');
+  // Batch bar: step through the searches of a batch
+  function showBatchBar() {
+    const b = GM_getValue('batch', null);
+    const cur = currentSearch();
+    if (!b || !b.items || !cur) return;
+    const idx = b.items.findIndex((it) => normQ(it.query) === normQ(cur.query));
+    if (idx < 0) return;
+    const bar = el('div', 'pnp-batchbar');
+    const prev = el('a', 'pnp-btn', '‹');
+    const next = el('a', 'pnp-btn', '›');
+    if (idx > 0) prev.href = searchUrl(b.items[idx - 1].query, b.where); else prev.classList.add('pnp-off');
+    if (idx < b.items.length - 1) next.href = searchUrl(b.items[idx + 1].query, b.where); else next.classList.add('pnp-off');
+    bar.appendChild(prev);
+    b.items.forEach((it, i) => {
+      const a = el('a', 'pnp-bitem' + (i === idx ? ' pnp-bcur' : ''), it.label);
+      a.href = searchUrl(it.query, b.where);
+      a.title = it.query;
+      bar.appendChild(a);
+    });
+    bar.appendChild(next);
+    const tabs = el('button', 'pnp-btn', 'Open all as tabs');
+    tabs.addEventListener('click', () => b.items.forEach((it, i) => {
+      if (i !== idx) GM_openInTab(location.origin + searchUrl(it.query, b.where), { active: false });
+    }));
+    const end = el('button', 'pnp-btn', '×');
+    end.title = 'End batch';
+    end.addEventListener('click', () => { GM_setValue('batch', null); bar.remove(); });
+    bar.append(tabs, end);
+    document.body.appendChild(bar);
+  }
+  showBatchBar();
+
+  const searchBtn = el('button', 'pnp-btn pnp-search-btn', 'Search');
   searchBtn.addEventListener('click', openSearch);
   document.body.appendChild(searchBtn);
 
-  GM_registerMenuCommand('Alias search', openSearch);
+  GM_registerMenuCommand('Search', openSearch);
+  GM_registerMenuCommand('Saved groups', () => openGroups());
   GM_registerMenuCommand('Settings', openSettings);
 })();
