@@ -20,8 +20,8 @@ A free userscript that makes Pixiv novel listings easier to browse. No paid APIs
 - **"+" on search pages.** Every tag on a search results page, related tags included, gets a small **+**: add it to one of your search's OR groups, add it as a new required term, or exclude it. **Save to group** adds it to one of your saved groups.
 - **Your glossary.** `a | b | c = Name` merges tags Pixiv hasn't linked.
 
-## Hover popups
-Novel info shows in a popup when you hover a card for half a second, so it works with every Pixiv layout. **Pin** keeps it open; Esc or × closes it. Settings (⚙) can switch to the old box under each card instead.
+## Info inside the cards
+Novel info goes inside each of Pixiv's own cards, as a row below the cover and title, and the card grows to fit. In carousels it's more compact. If you prefer, ⚙ can switch to a popup when hovering a card instead.
 
 ## Local LLM (optional, off by default)
 Summaries and better translation using a model on your own computer: free and private. Turn it on or off with the **AI** pill in any popup, the userscript menu, or ⚙.

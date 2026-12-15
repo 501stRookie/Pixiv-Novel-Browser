@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.10.0
+// @version      1.11.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -28,7 +28,8 @@
     autoTranslate: true,   // translate as soon as a card loads
     glossary: '',          // "日本語 = English" one per line (single names and terms)
     glossaryVer: 0,
-    display: 'hover',      // hover: popup next to the card | inline: box under the card
+    display: 'card',       // card: info inside each card (cards grow) | hover: popup next to the card
+    displayVer: 2,
     llm: {
       enabled: false,      // off unless you switch it on
       api: 'ollama',       // ollama | openai (LM Studio, llama.cpp, KoboldCpp, ...)
@@ -41,6 +42,7 @@
   const stored = GM_getValue('settings', {});
   const settings = Object.assign({}, DEFAULTS, stored);
   settings.llm = Object.assign({}, DEFAULTS.llm, stored.llm || {});
+  if (stored.displayVer !== 2) { settings.display = 'card'; settings.displayVer = 2; } // cards are the default again
   const saveSettings = () => GM_setValue('settings', settings);
 
   // Saved groups: one character / game / anything, with every tag that means it.
@@ -884,6 +886,10 @@
   .pnp-err{color:#ff4060}
   .pnp-links{max-height:480px;overflow:auto}
   .pnp-subpanel{margin:8px 0 0;background:var(--pnp-bg);border:1px solid var(--pnp-line)}
+  .pnp-incard{position:relative;z-index:1;clear:both;align-self:stretch}
+  .pnp-narrow{padding:8px 10px;font-size:12px}
+  .pnp-narrow .pnp-desc{max-height:7em}
+  .pnp-narrow .pnp-meta{gap:4px}
   .pnp-subpanel .pnp-gear,.pnp-subpanel .pnp-ai{display:none}
   .pnp-btn.pnp-ai{background:transparent;color:var(--pnp-sub);border:1px solid var(--pnp-surface2)}
   .pnp-btn.pnp-ai-on{color:#1db954;border-color:#1db954}
@@ -1257,7 +1263,7 @@
     panel.textContent = 'Loading…';
     const key = String(id);
     (key.startsWith('s') ? getSeries(key.slice(1)) : getNovel(key)).then(
-      (data) => renderPanel(panel, Object.assign({ id }, data), root),
+      (data) => { renderPanel(panel, Object.assign({ id }, data), root); if (root) growCard(root); },
       (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + errText(e))); }
     );
   }
@@ -1294,7 +1300,54 @@
     }
   }, { rootMargin: '300px' });
 
-  // hover popup for narrow cards (carousels, cover grids)
+  // ---------------------------------------------------------------- growing Pixiv's cards
+  // Put the info box at the bottom of the card as its own full-width row,
+  // then lift the fixed heights that would make it spill over other things.
+  function placePanel(root, panel) {
+    const cs = getComputedStyle(root);
+    if (cs.display.includes('grid')) {
+      const tracks = cs.gridTemplateRows && cs.gridTemplateRows !== 'none'
+        ? cs.gridTemplateRows.replace(/\[[^\]]*\]/g, ' ').trim().split(/\s+/).filter(Boolean).length : 1;
+      panel.style.gridColumn = '1 / -1';
+      panel.style.gridRow = String(tracks + 1);
+    } else if (cs.display.includes('flex') && !cs.flexDirection.startsWith('column')) {
+      root.style.flexWrap = 'wrap';
+      panel.style.flex = '0 0 100%';
+    }
+    root.appendChild(panel);
+    if (window.ResizeObserver) {
+      let t = null;
+      new ResizeObserver(() => { clearTimeout(t); t = setTimeout(() => growCard(root), 50); }).observe(panel);
+    }
+    growCard(root);
+  }
+  const isCardLink = (n) => n.querySelector && n.querySelector(NOVEL_SEL + ',' + SERIES_SEL);
+  function growCard(root) {
+    let node = root;
+    for (let i = 0; i < 8 && node && node !== document.body; i++) {
+      const c = getComputedStyle(node);
+      // a box whose content no longer fits was given a fixed size: let it size to its content
+      if (node.scrollHeight > node.clientHeight + 2) {
+        node.style.height = 'auto';
+        node.style.maxHeight = 'none';
+        if (c.overflowY !== 'visible') node.style.overflowY = 'visible';
+      }
+      if (c.maxHeight !== 'none' && node.scrollHeight > node.clientHeight + 2) node.style.maxHeight = 'none';
+      const parent = node.parentElement;
+      if (!parent) break;
+      const pc = getComputedStyle(parent);
+      const isList = [...parent.children].filter(isCardLink).length > 1;
+      if (pc.display.includes('grid')) {
+        parent.style.gridAutoRows = 'auto';
+        if (isList) parent.style.gridTemplateRows = 'none';
+        node.style.alignSelf = node.style.alignSelf || 'start';
+      }
+      if (isList) break; // reached the list of cards
+      node = parent;
+    }
+  }
+
+  // hover popup (optional, set in ⚙)
   let pop = null;
   let hoverTimer = null;
   function showPop(root, id) {
@@ -1374,7 +1427,7 @@
       root.dataset.pnpId = id;
 
       const width = root.getBoundingClientRect().width;
-      if (settings.display === 'hover' || (width && width < 300)) {
+      if (settings.display === 'hover') {
         if (!root.dataset.pnpHover) {
           root.dataset.pnpHover = '1';
           root.addEventListener('mouseenter', () => {
@@ -1386,9 +1439,9 @@
         }
         continue;
       }
-      const panel = el('div', 'pnp-panel');
+      const panel = el('div', 'pnp-panel pnp-incard' + (width && width < 300 ? ' pnp-narrow' : ''));
       panel.addEventListener('click', (e) => { if (e.target.closest('a')) return; e.stopPropagation(); });
-      root.appendChild(panel);
+      placePanel(root, panel);
       io.observe(root);
     }
   }
@@ -1493,7 +1546,7 @@
 
     const dispLabel = el('label', null, 'Show novel info: ');
     const disp = el('select');
-    for (const [v, t] of [['hover', 'In a popup when hovering a card (works with every layout)'], ['inline', 'In a box under each card']]) {
+    for (const [v, t] of [['card', 'Inside each card (cards grow to fit)'], ['hover', 'In a popup when hovering a card']]) {
       const o = el('option', null, t);
       o.value = v;
       if (settings.display === v) o.selected = true;
