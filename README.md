@@ -27,7 +27,7 @@ Novel info shows in a popup when you hover a card for half a second, so it works
 Summaries and better translation using a model on your own computer: free and private. Turn it on or off with the **AI** pill in any popup, the userscript menu, or ⚙.
 - Works with **Ollama** (start it with `OLLAMA_ORIGINS=*` set) or **LM Studio / llama.cpp / KoboldCpp** (OpenAI-compatible server). Set the address and model in ⚙ → Local LLM; **Test & list models** checks the connection.
 - Qwen models handle Japanese and Chinese well, e.g. `qwen2.5:7b` (or `14b` with enough memory).
-- **Summarize** in a popup: a few sentences plus themes for a novel, one line per piece for compilations, and an overview plus one line per episode for series.
+- **Summarize** in a popup: a full plot summary from beginning to end. The whole text is read in parts that fit the model, then combined. Compilations get a full summary per piece; series get one per episode plus an overview. Long works take a while: the button shows progress, and clicking it again stops.
 - Names: your groups, glossary and Pixiv's tag translations are swapped in and passed to the model. Names nobody knows yet are left in the original script rather than guessed.
 - If it isn't running, the script says so and falls back to the normal translator.
 

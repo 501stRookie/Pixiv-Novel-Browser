@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.9.0
+// @version      1.10.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -34,7 +34,7 @@
       api: 'ollama',       // ollama | openai (LM Studio, llama.cpp, KoboldCpp, ...)
       url: 'http://localhost:11434',
       model: 'qwen2.5:7b',
-      maxChars: 6000,      // how much story text goes into a summary request
+      maxChars: 5000,      // story text per request; long works are read in parts of this size
       translate: true,     // also use it for translating titles, blurbs and tags
     },
   };
@@ -431,7 +431,7 @@
       let out;
       if (c.api === 'ollama') {
         const j = await gmJson('POST', base + '/api/chat',
-          { model: c.model, messages, stream: false, options: { temperature: 0.2, num_ctx: 8192 } }, 240000);
+          { model: c.model, messages, stream: false, options: { temperature: 0.2, num_ctx: 12288 } }, 240000);
         out = j.message && j.message.content;
       } else {
         const j = await gmJson('POST', base.replace(/\/v1$/, '') + '/v1/chat/completions',
@@ -542,44 +542,100 @@
   }
   const plain = (s) => cleanMarkup(s).replace(/\[newpage\]|\[chapter:[^\]]*\]/g, '').replace(/\n{3,}/g, '\n\n').trim();
 
-  async function summarize(data) {
-    const key = 'sum|' + data.id + '|' + settings.llm.model + '|' + settings.llm.maxChars + '|' + settings.glossaryVer;
+  // Full plot summaries. The whole text is read in parts that fit the model:
+  // each part gets detailed plot notes (with the story so far carried along),
+  // then the notes become one beginning-to-end summary.
+  const sumKey = (id) => 'sum2|' + id + '|' + settings.llm.model + '|' + settings.llm.maxChars + '|' + settings.glossaryVer;
+
+  function chunkText(text, size) {
+    const out = [];
+    let cur = '';
+    for (const para of text.split('\n')) {
+      if (cur && cur.length + para.length + 1 > size) { out.push(cur); cur = ''; }
+      if (para.length > size) { for (let i = 0; i < para.length; i += size) out.push(para.slice(i, i + size)); continue; }
+      cur = cur ? cur + '\n' + para : para;
+    }
+    if (cur.trim()) out.push(cur);
+    return out;
+  }
+
+  async function llmAsk(task, body, tags) {
+    const names = namesFor(body, tags);
+    const user = (names.length ? 'Names:\n' + names.join('\n') + '\n\n' : '') + task + ' Write in English.\n\n' + applyGlossary(body);
+    return llmChat(LLM_RULES, user);
+  }
+
+  // One story's text -> full plot summary
+  async function plotSummary(title, text, tags, ctl, label) {
+    const chunks = chunkText(text, settings.llm.maxChars);
+    if (!chunks.length) return '(no text)';
+    const head = 'TITLE: ' + title + '\n';
+    if (chunks.length === 1) {
+      ctl.progress(label);
+      return llmAsk('Write a full plot summary of this story from beginning to end: every major event in order, ' +
+        'who does what and why, how the characters and their relationships change, and how it ends. Several paragraphs. ' +
+        'Output only the summary.', head + '\nSTORY:\n' + chunks[0], tags);
+    }
+    const notes = [];
+    for (let i = 0; i < chunks.length; i++) {
+      ctl.check();
+      ctl.progress(label + 'part ' + (i + 1) + ' of ' + chunks.length);
+      const sofar = notes.join('\n').slice(-2500);
+      notes.push(await llmAsk('This is part ' + (i + 1) + ' of ' + chunks.length + ' of a story. Write detailed plot notes ' +
+        'for this part only: every significant event in order, who does what, and any change in relationships or situation. ' +
+        'Use bullet points. Output only the notes.',
+        head + (sofar ? '\nSTORY SO FAR (your earlier notes):\n' + sofar + '\n' : '') + '\nPART ' + (i + 1) + ':\n' + chunks[i], tags));
+    }
+    ctl.check();
+    ctl.progress(label + 'writing the summary');
+    return llmAsk('Below are plot notes covering a whole story, part by part. Write a full plot summary of the story from ' +
+      'beginning to end in flowing paragraphs: every major event in order, the characters\' motives and how their ' +
+      'relationships change, and the ending. Output only the summary.',
+      head + '\n' + notes.map((n, i) => 'NOTES FOR PART ' + (i + 1) + ':\n' + n).join('\n\n'), tags);
+  }
+
+  async function summarize(data, ctl) {
+    const key = sumKey(data.id);
     if (trCache[key]) return trCache[key].v;
-    const max = settings.llm.maxChars;
-    const tagLine = data.tags.map((t) => t.tag + (t.en ? ' (' + t.en + ')' : '')).join(', ');
-    let task;
-    let body = 'TITLE: ' + data.title + '\nTAGS: ' + tagLine + '\nDESCRIPTION: ' + (data.desc || '(none)') + '\n';
+    let out;
     if (data.isSeries) {
-      task = 'This is a series. From its description and the episode blurbs, write 3-5 sentences on the premise, the main ' +
-        'characters and how the story develops, then one short line per episode, numbered.';
-      const eps = data.episodes.slice(0, 15);
+      const eps = data.episodes;
+      const parts = [];
       for (let i = 0; i < eps.length; i++) {
-        let blurb = '';
-        try { blurb = (await getNovel(eps[i].id)).desc; } catch (e) { /* skip */ }
-        body += '\nEPISODE ' + (i + 1) + ': ' + eps[i].title + (blurb ? '\n' + blurb.slice(0, 600) : '');
+        ctl.check();
+        const k = sumKey(eps[i].id);
+        let sum = trCache[k] && trCache[k].v;
+        if (!sum) {
+          const content = await getContent(eps[i].id);
+          sum = await plotSummary(eps[i].title, plain(content), data.tags, ctl, 'Episode ' + (i + 1) + '/' + eps.length + ': ');
+          trCache[k] = { v: sum, t: Date.now() };
+          scheduleSave();
+        }
+        parts.push('Episode ' + (i + 1) + (eps[i].title ? ' — ' + eps[i].title : '') + '\n' + sum);
       }
+      ctl.check();
+      ctl.progress('Writing the series overview');
+      const overview = await llmAsk('Below are plot summaries of every episode of a series, in order. Write an overview of the ' +
+        'whole series in two or three paragraphs: the premise, the main arc, and where it has got to. Output only the overview.',
+        'SERIES: ' + data.title + '\nDESCRIPTION: ' + (data.desc || '') + '\n\n' + parts.join('\n\n'), data.tags);
+      out = 'Overview\n' + overview + '\n\n' + parts.join('\n\n') +
+        (data.count > eps.length ? '\n\n(The first ' + eps.length + ' of ' + data.count + ' episodes are covered.)' : '');
     } else {
       const content = await getContent(data.id);
       if (data.toc && data.toc.items.length > 1) {
         const pieces = splitPieces(content, data.toc.kind);
-        const each = Math.max(300, Math.floor(max / pieces.length));
-        task = 'This is a collection of ' + pieces.length + ' separate pieces. Give one numbered line per piece, ' +
-          'each one or two sentences on who is in it and what happens.';
-        pieces.forEach((pc, i) => {
+        const parts = [];
+        for (let i = 0; i < pieces.length; i++) {
+          ctl.check();
           const title = data.toc.items[i] ? data.toc.items[i].title : '';
-          body += '\nPIECE ' + (i + 1) + (title ? ' — ' + title : '') + ':\n' + plain(pc).slice(0, each) + '\n';
-        });
+          const sum = await plotSummary(title || data.title, plain(pieces[i]), data.tags, ctl, 'Piece ' + (i + 1) + '/' + pieces.length + ': ');
+          parts.push((i + 1) + '. ' + (title || 'Piece ' + (i + 1)) + '\n' + sum);
+        }
+        out = parts.join('\n\n');
       } else {
-        task = 'Summarize this story in 3-5 sentences: the setup, the main characters and what happens. ' +
-          'Then add one short line starting "Themes:" with its notable themes and content.';
-        const txt = plain(content);
-        body += '\nSTORY TEXT' + (txt.length > max ? ' (beginning only)' : '') + ':\n' + txt.slice(0, max);
+        out = await plotSummary(data.title, plain(content), data.tags, ctl, '');
       }
     }
-    const names = namesFor(body, data.tags);
-    const user = (names.length ? 'Names:\n' + names.join('\n') + '\n\n' : '') + task +
-      ' Write in English. Output only the summary.\n\n' + applyGlossary(body);
-    const out = await llmChat(LLM_RULES, user);
     trCache[key] = { v: out, t: Date.now() };
     scheduleSave();
     return out;
@@ -831,7 +887,7 @@
   .pnp-subpanel .pnp-gear,.pnp-subpanel .pnp-ai{display:none}
   .pnp-btn.pnp-ai{background:transparent;color:var(--pnp-sub);border:1px solid var(--pnp-surface2)}
   .pnp-btn.pnp-ai-on{color:#1db954;border-color:#1db954}
-  .pnp-summary{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--pnp-bg);border-left:3px solid var(--pnp-accent);white-space:pre-wrap}
+  .pnp-summary{margin-top:8px;max-height:50vh;overflow:auto;padding:10px 12px;border-radius:8px;background:var(--pnp-bg);border-left:3px solid var(--pnp-accent);white-space:pre-wrap}
   .pnp-summary-h{font-weight:700;font-size:12px;color:var(--pnp-sub);margin-bottom:2px}
   .pnp-popbar{display:flex;justify-content:flex-end;gap:6px;padding:8px 10px 0}
   .pnp-popbar .pnp-btn{line-height:22px;padding:0 10px;background:var(--pnp-surface)}
@@ -973,27 +1029,35 @@
     panel.appendChild(sumBox);
     const showSummary = (text) => {
       sumBox.textContent = '';
-      sumBox.appendChild(el('div', 'pnp-summary-h', 'Summary (local LLM)'));
+      sumBox.appendChild(el('div', 'pnp-summary-h', 'Plot summary (local LLM)'));
       sumBox.appendChild(el('div', null, text));
       sumBox.style.display = '';
     };
-    const cachedSum = trCache['sum|' + data.id + '|' + settings.llm.model + '|' + settings.llm.maxChars + '|' + settings.glossaryVer];
+    const cachedSum = trCache[sumKey(data.id)];
     if (llmOn() && cachedSum) { showSummary(cachedSum.v); sumBtn.remove(); }
+    let ctl = null;
     sumBtn.addEventListener('click', async (e) => {
       e.preventDefault();
       e.stopPropagation();
-      sumBtn.disabled = true;
-      sumBtn.textContent = 'Summarizing…';
+      if (ctl) { ctl.stopped = true; sumBtn.textContent = 'Stopping…'; return; } // second click stops
+      ctl = {
+        stopped: false,
+        check() { if (this.stopped) throw new Error('Stopped.'); },
+        progress(t) { sumBtn.textContent = (t ? t + ' · ' : 'Summarizing · ') + 'click to stop'; },
+      };
+      sumBtn.classList.remove('pnp-primary');
+      ctl.progress('Reading the text');
       try {
-        showSummary(await summarize(data));
+        showSummary(await summarize(data, ctl));
         sumBtn.remove();
       } catch (err) {
-        sumBtn.disabled = false;
         sumBtn.textContent = 'Summarize';
+        sumBtn.classList.add('pnp-primary');
         sumBox.textContent = '';
         sumBox.appendChild(el('div', 'pnp-err', errText(err)));
         sumBox.style.display = '';
       }
+      ctl = null;
     });
 
     // Title: always show the translation; show the full original when the
@@ -1488,7 +1552,7 @@
       } catch (err) { lStatus.textContent = errText(err); }
       Object.assign(settings.llm, saved);
     });
-    const lMaxL = el('label', null, 'Story text per summary (characters): ');
+    const lMaxL = el('label', null, 'Text per request (characters; long works are read in parts this size): ');
     const lMax = el('input');
     lMax.type = 'number';
     lMax.min = '1000';
@@ -1539,7 +1603,7 @@
       settings.display = disp.value;
       Object.assign(settings.llm, {
         enabled: lOn.checked, api: lApi.value, url: lUrl.value.trim() || DEFAULTS.llm.url,
-        model: lMod.value.trim() || DEFAULTS.llm.model, maxChars: Math.max(1000, Number(lMax.value) || 6000), translate: lTr.checked,
+        model: lMod.value.trim() || DEFAULTS.llm.model, maxChars: Math.max(1000, Number(lMax.value) || 5000), translate: lTr.checked,
       });
       llmDownUntil = 0;
       settings.glossary = ta.value;
