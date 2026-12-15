@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.13.0
+// @version      1.14.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -998,7 +998,7 @@
   .pnp-addmenu-h{font-weight:700;font-size:14px}
 
   /* floating buttons and batch bar */
-  .pnp-search-btn{position:fixed;left:16px;bottom:16px;cursor:grab;touch-action:none;z-index:2147483000;background:var(--pnp-accent);color:#fff;
+  .pnp-search-btn{position:fixed;right:16px;top:60%;cursor:grab;touch-action:none;z-index:2147483000;background:var(--pnp-accent);color:#fff;
     line-height:40px;padding:0 20px;font-size:14px;box-shadow:var(--pnp-shadow)}
   .pnp-search-btn:hover{background:var(--pnp-accent-hover);filter:none}
   .pnp-batchbar{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:2147482900;display:flex;gap:6px;align-items:center;
@@ -2241,17 +2241,18 @@
   }
   showBatchBar();
 
-  // Floating Search button: bottom left by default; drag it anywhere and it stays there.
+  // Floating Search button: right edge, a bit below the middle, by default; drag it anywhere and it stays there.
   const searchBtn = el('button', 'pnp-btn pnp-search-btn', 'Search');
   searchBtn.title = 'Click to search · drag to move';
   const placeSearchBtn = () => {
     const pos = GM_getValue('searchBtnPos', null);
-    if (!pos) { searchBtn.style.left = ''; searchBtn.style.top = ''; searchBtn.style.bottom = ''; return; }
+    if (!pos) { searchBtn.style.left = ''; searchBtn.style.top = ''; searchBtn.style.bottom = ''; searchBtn.style.right = ''; return; }
     const w = searchBtn.offsetWidth || 90;
     const h = searchBtn.offsetHeight || 40;
     searchBtn.style.left = Math.min(Math.max(0, pos.x * window.innerWidth), window.innerWidth - w) + 'px';
     searchBtn.style.top = Math.min(Math.max(0, pos.y * window.innerHeight), window.innerHeight - h) + 'px';
     searchBtn.style.bottom = 'auto';
+    searchBtn.style.right = 'auto';
   };
   let drag = null;
   searchBtn.addEventListener('pointerdown', (e) => {
@@ -2267,6 +2268,7 @@
     searchBtn.style.left = Math.min(Math.max(0, e.clientX - drag.dx), window.innerWidth - searchBtn.offsetWidth) + 'px';
     searchBtn.style.top = Math.min(Math.max(0, e.clientY - drag.dy), window.innerHeight - searchBtn.offsetHeight) + 'px';
     searchBtn.style.bottom = 'auto';
+    searchBtn.style.right = 'auto';
   });
   searchBtn.addEventListener('pointerup', () => {
     if (!drag) return;
