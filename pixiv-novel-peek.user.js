@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.12.0
+// @version      1.13.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -998,7 +998,7 @@
   .pnp-addmenu-h{font-weight:700;font-size:14px}
 
   /* floating buttons and batch bar */
-  .pnp-search-btn{position:fixed;right:16px;bottom:16px;z-index:2147483000;background:var(--pnp-accent);color:#fff;
+  .pnp-search-btn{position:fixed;left:16px;bottom:16px;cursor:grab;touch-action:none;z-index:2147483000;background:var(--pnp-accent);color:#fff;
     line-height:40px;padding:0 20px;font-size:14px;box-shadow:var(--pnp-shadow)}
   .pnp-search-btn:hover{background:var(--pnp-accent-hover);filter:none}
   .pnp-batchbar{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:2147482900;display:flex;gap:6px;align-items:center;
@@ -2241,9 +2241,47 @@
   }
   showBatchBar();
 
+  // Floating Search button: bottom left by default; drag it anywhere and it stays there.
   const searchBtn = el('button', 'pnp-btn pnp-search-btn', 'Search');
-  searchBtn.addEventListener('click', openSearch);
+  searchBtn.title = 'Click to search · drag to move';
+  const placeSearchBtn = () => {
+    const pos = GM_getValue('searchBtnPos', null);
+    if (!pos) { searchBtn.style.left = ''; searchBtn.style.top = ''; searchBtn.style.bottom = ''; return; }
+    const w = searchBtn.offsetWidth || 90;
+    const h = searchBtn.offsetHeight || 40;
+    searchBtn.style.left = Math.min(Math.max(0, pos.x * window.innerWidth), window.innerWidth - w) + 'px';
+    searchBtn.style.top = Math.min(Math.max(0, pos.y * window.innerHeight), window.innerHeight - h) + 'px';
+    searchBtn.style.bottom = 'auto';
+  };
+  let drag = null;
+  searchBtn.addEventListener('pointerdown', (e) => {
+    const r = searchBtn.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, sx: e.clientX, sy: e.clientY, moved: false };
+    searchBtn.setPointerCapture(e.pointerId);
+  });
+  searchBtn.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    if (!drag.moved && Math.abs(e.clientX - drag.sx) + Math.abs(e.clientY - drag.sy) < 6) return;
+    drag.moved = true;
+    searchBtn.style.cursor = 'grabbing';
+    searchBtn.style.left = Math.min(Math.max(0, e.clientX - drag.dx), window.innerWidth - searchBtn.offsetWidth) + 'px';
+    searchBtn.style.top = Math.min(Math.max(0, e.clientY - drag.dy), window.innerHeight - searchBtn.offsetHeight) + 'px';
+    searchBtn.style.bottom = 'auto';
+  });
+  searchBtn.addEventListener('pointerup', () => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    searchBtn.style.cursor = '';
+    if (moved) {
+      const r = searchBtn.getBoundingClientRect();
+      GM_setValue('searchBtnPos', { x: r.left / window.innerWidth, y: r.top / window.innerHeight });
+    } else openSearch();
+  });
+  window.addEventListener('resize', placeSearchBtn);
   document.body.appendChild(searchBtn);
+  placeSearchBtn();
+  GM_registerMenuCommand('Reset Search button position', () => { GM_setValue('searchBtnPos', null); placeSearchBtn(); });
 
   GM_registerMenuCommand('Search', openSearch);
   GM_registerMenuCommand('Saved groups', () => openGroups());
