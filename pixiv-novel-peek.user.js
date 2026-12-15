@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.11.0
+// @version      1.12.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -28,8 +28,9 @@
     autoTranslate: true,   // translate as soon as a card loads
     glossary: '',          // "日本語 = English" one per line (single names and terms)
     glossaryVer: 0,
-    display: 'card',       // card: info inside each card (cards grow) | hover: popup next to the card
-    displayVer: 2,
+    display: 'cards',      // cards: the script draws its own cards | card: info inside Pixiv's cards | hover: popup
+    displayVer: 3,
+    pixivView: false,      // show Pixiv's own list instead of the script's cards
     llm: {
       enabled: false,      // off unless you switch it on
       api: 'ollama',       // ollama | openai (LM Studio, llama.cpp, KoboldCpp, ...)
@@ -42,7 +43,7 @@
   const stored = GM_getValue('settings', {});
   const settings = Object.assign({}, DEFAULTS, stored);
   settings.llm = Object.assign({}, DEFAULTS.llm, stored.llm || {});
-  if (stored.displayVer !== 2) { settings.display = 'card'; settings.displayVer = 2; } // cards are the default again
+  if (stored.displayVer !== 3) { settings.display = 'cards'; settings.displayVer = 3; } // script-built cards by default
   const saveSettings = () => GM_setValue('settings', settings);
 
   // Saved groups: one character / game / anything, with every tag that means it.
@@ -751,7 +752,7 @@
   async function getSeries(sid) {
     const key = 's' + sid;
     const hit = novelCache[key];
-    if (hit && Date.now() - hit.t < TTL) return hit;
+    if (hit && hit.v === 2 && Date.now() - hit.t < TTL) return hit;
     return enqueue(async () => {
       const r = await fetch('/ajax/novel/series/' + sid, { credentials: 'include' });
       const j = await r.json();
@@ -784,7 +785,12 @@
       const data = {
         t: Date.now(),
         isSeries: true,
+        v: 2,
         url: '/novel/series/' + sid,
+        author: b.userName || '', userId: b.userId || '',
+        r18: Number(b.xRestrict) || 0,
+        cover: (b.cover && b.cover.urls && (b.cover.urls['480mw'] || b.cover.urls['240mw'] || b.cover.urls.original)) || '',
+        date: String(b.updateDate || b.lastPublishedContentTimestamp || b.createDate || '').slice(0, 10),
         title: b.title || '',
         desc: htmlToText(b.caption || b.description || ''),
         tags,
@@ -804,7 +810,7 @@
 
   async function getNovel(id) {
     const hit = novelCache[id];
-    if (hit && Date.now() - hit.t < TTL) return hit;
+    if (hit && hit.v === 2 && Date.now() - hit.t < TTL) return hit;
     return enqueue(async () => {
       const r = await fetch('/ajax/novel/' + id, { credentials: 'include' });
       const j = await r.json();
@@ -823,6 +829,12 @@
       const links = extractLinks(content + '\n' + htmlToText(b.description) + '\n' + (b.description || ''), String(id));
       const data = {
         t: Date.now(),
+        v: 2,
+        author: b.userName || '', userId: b.userId || '',
+        r18: Number(b.xRestrict) || 0,
+        cover: b.coverUrl || '',
+        date: String(b.uploadDate || b.createDate || '').slice(0, 10),
+        likes: b.bookmarkCount || 0,
         title: b.title || '',
         desc: htmlToText(b.description),
         tags,
@@ -886,6 +898,22 @@
   .pnp-err{color:#ff4060}
   .pnp-links{max-height:480px;overflow:auto}
   .pnp-subpanel{margin:8px 0 0;background:var(--pnp-bg);border:1px solid var(--pnp-line)}
+  .pnp-cardsview{margin:8px 0 16px;width:100%}
+  .pnp-viewbar{display:flex;gap:6px;margin:0 0 12px}
+  .pnp-viewbar .pnp-btn{line-height:30px;padding:0 16px;font-size:13px}
+  .pnp-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(460px,1fr));gap:16px}
+  .pnp-card{display:flex;gap:14px;align-items:flex-start;background:var(--pnp-surface);border-radius:12px;padding:14px;min-width:0}
+  .pnp-coverlink{flex:none;display:block}
+  .pnp-cover{width:96px;aspect-ratio:96/136;object-fit:cover;border-radius:6px;background:var(--pnp-surface2);display:block}
+  .pnp-card > .pnp-panel{margin:0;padding:0;background:transparent;flex:1;min-width:0}
+  .pnp-card .pnp-title a{font-size:15px}
+  .pnp-card .pnp-desc{max-height:16em}
+  .pnp-taglink{color:var(--pnp-tag);text-decoration:none}
+  .pnp-taglink:hover{text-decoration:underline}
+  .pnp-r18{color:#ff4060;font-weight:700}
+  .pnp-author{color:var(--pnp-text);text-decoration:none;font-weight:700}
+  .pnp-author:hover{text-decoration:underline}
+  @media (max-width:640px){.pnp-cards{grid-template-columns:1fr}}
   .pnp-incard{position:relative;z-index:1;clear:both;align-self:stretch}
   .pnp-narrow{padding:8px 10px;font-size:12px}
   .pnp-narrow .pnp-desc{max-height:7em}
@@ -1009,7 +1037,15 @@
     else if (data.isComp) meta.appendChild(el('span', 'pnp-badge', 'Compilation'));
     if (data.isSeries) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Series · ' + data.count + ' episode' + (data.count === 1 ? '' : 's')));
     else if (data.series) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Part of a series'));
+    if (data.r18) meta.insertBefore(el('span', 'pnp-r18', data.r18 === 2 ? 'R-18G' : 'R-18'), meta.firstChild);
+    if (!root && data.author) {
+      const au = el('a', 'pnp-author', data.author);
+      if (data.userId) au.href = '/users/' + data.userId;
+      meta.appendChild(au);
+    }
     if (data.chars) meta.appendChild(el('span', null, kfmt(data.chars) + ' chars' + (data.pages > 1 ? ' · ' + data.pages + ' pages' : '')));
+    if (!root && data.likes) meta.appendChild(el('span', null, '♥ ' + data.likes.toLocaleString()));
+    if (!root && data.date) meta.appendChild(el('span', null, data.date));
     const trBtn = el('button', 'pnp-btn', 'Translate');
     const aiPill = el('button', 'pnp-btn pnp-ai' + (llmOn() ? ' pnp-ai-on' : ''), llmOn() ? 'AI on' : 'AI off');
     aiPill.title = llmOn() ? 'Local LLM is on: click to turn it off' : 'Local LLM is off: click to turn it on (set it up in ⚙)';
@@ -1153,7 +1189,8 @@
     if (!tagSlots.length && data.tags.length) {
       const row = el('div', 'pnp-tags');
       for (const t of data.tags) {
-        const s = el('span', null, '#' + t.tag);
+        const s = el('a', 'pnp-taglink', '#' + t.tag);
+        s.href = '/tags/' + encodeURIComponent(t.tag) + '/novels';
         const span = el('span', 'pnp-tag-en');
         s.appendChild(span);
         row.appendChild(s);
@@ -1263,7 +1300,7 @@
     panel.textContent = 'Loading…';
     const key = String(id);
     (key.startsWith('s') ? getSeries(key.slice(1)) : getNovel(key)).then(
-      (data) => { renderPanel(panel, Object.assign({ id }, data), root); if (root) growCard(root); },
+      (data) => { renderPanel(panel, Object.assign({ id }, data), root); if (root) growCard(root); if (panel.__onData) panel.__onData(data); },
       (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + errText(e))); }
     );
   }
@@ -1400,6 +1437,7 @@
     updateTheme();
     const here = currentId();
     const hereSeries = currentSeries();
+    const lists = new Map(); // cards mode: list element -> Map(card -> {id, title})
     const anchors = [...document.querySelectorAll(NOVEL_SEL)].map((a) => [a, false])
       .concat([...document.querySelectorAll(SERIES_SEL)].map((a) => [a, true]));
     for (const [a, isSeries] of anchors) {
@@ -1418,6 +1456,18 @@
       }
       const root = findCardRoot(a, isSeries);
       if (!root || root === document.documentElement) continue;
+      if (settings.display === 'cards') {
+        if (root.closest('.pnp-cardsview')) continue;
+        // read the id from the link every time: Pixiv reuses card elements across pages
+        const list = root.parentElement;
+        if (!lists.has(list)) lists.set(list, new Map());
+        const items = lists.get(list);
+        const prev = items.get(root);
+        if (prev && !prev.id.startsWith('s') && isSeries) continue; // a single novel's card wins over its series link
+        const title = a.textContent.trim();
+        items.set(root, { id, title: prev && prev.id === id && prev.title ? prev.title : title });
+        continue;
+      }
       if (root.dataset.pnpId === id && (root.querySelector(':scope > .pnp-panel') || root.dataset.pnpHover)) continue;
       // a card React reused for a different novel: clean up
       if (root.dataset.pnpId && root.dataset.pnpId !== id) {
@@ -1443,6 +1493,69 @@
       panel.addEventListener('click', (e) => { if (e.target.closest('a')) return; e.stopPropagation(); });
       placePanel(root, panel);
       io.observe(root);
+    }
+    if (settings.display === 'cards') {
+      for (const [list, items] of lists) {
+        if (items.size < 3) continue; // a list, not a single card or a pair
+        const ls = getComputedStyle(list);
+        if (/auto|scroll/.test(ls.overflowX)) continue; // carousels stay as Pixiv shows them
+        if (list.getBoundingClientRect().width < 520 && ls.display !== 'none') continue;
+        const entries = [...items.entries()].sort((x, y) =>
+          (x[0].compareDocumentPosition(y[0]) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+        buildCards(list, entries);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- script-built cards
+  function setListHidden(list, hidden) {
+    if (hidden) list.style.setProperty('display', 'none', 'important');
+    else list.style.removeProperty('display');
+  }
+  function buildCards(list, entries) {
+    const sig = entries.map(([, it]) => it.id).join(',');
+    let view = list.__pnpView;
+    if (!view || !document.contains(view)) {
+      view = el('div', 'pnp-cardsview');
+      const bar = el('div', 'pnp-viewbar');
+      const cardsB = el('button', 'pnp-btn', 'Card view');
+      const pixivB = el('button', 'pnp-btn', 'Pixiv view');
+      const paint = () => {
+        cardsB.classList.toggle('pnp-primary', !settings.pixivView);
+        pixivB.classList.toggle('pnp-primary', settings.pixivView);
+        view.querySelector('.pnp-cards').style.display = settings.pixivView ? 'none' : '';
+        setListHidden(list, !settings.pixivView);
+      };
+      cardsB.addEventListener('click', () => { settings.pixivView = false; saveSettings(); paint(); });
+      pixivB.addEventListener('click', () => { settings.pixivView = true; saveSettings(); paint(); });
+      bar.append(cardsB, pixivB);
+      view.append(bar, el('div', 'pnp-cards'));
+      list.parentNode.insertBefore(view, list);
+      list.__pnpView = view;
+      view.__paint = paint;
+    }
+    setListHidden(list, !settings.pixivView);
+    view.__paint();
+    if (view.dataset.sig === sig) return;
+    view.dataset.sig = sig;
+    const grid = view.querySelector('.pnp-cards');
+    grid.textContent = '';
+    for (const [root, it] of entries) {
+      const card = el('div', 'pnp-card');
+      const img = root.querySelector('img');
+      const cover = el('img', 'pnp-cover');
+      if (img && img.src && !img.src.startsWith('data:')) cover.src = img.src;
+      cover.alt = '';
+      const link = el('a', 'pnp-coverlink');
+      link.href = it.id.startsWith('s') ? '/novel/series/' + it.id.slice(1) : '/novel/show.php?id=' + it.id;
+      link.appendChild(cover);
+      const panel = el('div', 'pnp-panel');
+      panel.textContent = it.title || 'Loading…';
+      panel.dataset.pnpLazy = it.id;
+      panel.__onData = (data) => { if (data.cover && !cover.src) cover.src = data.cover; else if (data.cover) cover.src = data.cover; };
+      card.append(link, panel);
+      grid.appendChild(card);
+      lazyIO.observe(panel);
     }
   }
 
@@ -1508,6 +1621,8 @@
     document.querySelectorAll('.pnp-tag-en').forEach((s) => s.remove());
     document.querySelectorAll('[data-pnp-tag]').forEach((a) => { delete a.dataset.pnpTag; a.classList.remove('pnp-dup'); });
     document.querySelectorAll('[data-pnp-id]').forEach((r) => { delete r.dataset.pnpId; });
+    document.querySelectorAll('.pnp-cardsview').forEach((v) => v.remove());
+    document.querySelectorAll('*').forEach((n) => { if (n.__pnpView) { setListHidden(n, false); n.__pnpView = null; } });
     hidePop(true);
     scan();
     scanTags();
@@ -1546,7 +1661,7 @@
 
     const dispLabel = el('label', null, 'Show novel info: ');
     const disp = el('select');
-    for (const [v, t] of [['card', 'Inside each card (cards grow to fit)'], ['hover', 'In a popup when hovering a card']]) {
+    for (const [v, t] of [['cards', 'As the script\'s own cards, replacing Pixiv\'s list'], ['card', 'Inside Pixiv\'s cards (cards grow to fit)'], ['hover', 'In a popup when hovering a card']]) {
       const o = el('option', null, t);
       o.value = v;
       if (settings.display === v) o.selected = true;
@@ -2079,7 +2194,7 @@
     if (!cur) return;
     const inQuery = new Set(parseQuery(cur.query).flatMap((f) => f.terms.map((t) => t.toLowerCase())));
     for (const a of document.querySelectorAll('a[href*="/tags/"]')) {
-      if (a.dataset.pnpAdd || a.closest('.pnp-panel, .pnp-modal-bg, .pnp-pop, .pnp-addmenu')) continue;
+      if (a.dataset.pnpAdd || a.closest('.pnp-modal-bg, .pnp-pop, .pnp-addmenu')) continue;
       const tag = tagFromHref(a.getAttribute('href'));
       if (!tag || /\s/.test(tag) || inQuery.has(tag.toLowerCase())) continue;
       if (!a.textContent.trim()) continue;
