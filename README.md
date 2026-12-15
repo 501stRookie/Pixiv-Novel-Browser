@@ -20,6 +20,17 @@ A free userscript that makes Pixiv novel listings easier to browse. No paid APIs
 - **"+" on search pages.** Every tag on a search results page, related tags included, gets a small **+**: add it to one of your search's OR groups, add it as a new required term, or exclude it. **Save to group** adds it to one of your saved groups.
 - **Your glossary.** `a | b | c = Name` merges tags Pixiv hasn't linked.
 
+## Hover popups
+Novel info shows in a popup when you hover a card for half a second, so it works with every Pixiv layout. **Pin** keeps it open; Esc or × closes it. Settings (⚙) can switch to the old box under each card instead.
+
+## Local LLM (optional, off by default)
+Summaries and better translation using a model on your own computer: free and private. Turn it on or off with the **AI** pill in any popup, the userscript menu, or ⚙.
+- Works with **Ollama** (start it with `OLLAMA_ORIGINS=*` set) or **LM Studio / llama.cpp / KoboldCpp** (OpenAI-compatible server). Set the address and model in ⚙ → Local LLM; **Test & list models** checks the connection.
+- Qwen models handle Japanese and Chinese well, e.g. `qwen2.5:7b` (or `14b` with enough memory).
+- **Summarize** in a popup: a few sentences plus themes for a novel, one line per piece for compilations, and an overview plus one line per episode for series.
+- Names: your groups, glossary and Pixiv's tag translations are swapped in and passed to the model. Names nobody knows yet are left in the original script rather than guessed.
+- If it isn't running, the script says so and falls back to the normal translator.
+
 ## Translation (free)
 - **Auto** (default): Chrome's built-in on-device translator if its language model is already downloaded, otherwise Google Translate's free endpoint.
 - **Chrome only**: waits for the model to download the first time.

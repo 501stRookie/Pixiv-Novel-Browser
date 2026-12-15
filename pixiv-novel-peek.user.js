@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.8.0
+// @version      1.9.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -11,6 +11,9 @@
 // @grant        GM_openInTab
 // @grant        unsafeWindow
 // @connect      translate.googleapis.com
+// @connect      localhost
+// @connect      127.0.0.1
+// @connect      *
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -25,8 +28,19 @@
     autoTranslate: true,   // translate as soon as a card loads
     glossary: '',          // "日本語 = English" one per line (single names and terms)
     glossaryVer: 0,
+    display: 'hover',      // hover: popup next to the card | inline: box under the card
+    llm: {
+      enabled: false,      // off unless you switch it on
+      api: 'ollama',       // ollama | openai (LM Studio, llama.cpp, KoboldCpp, ...)
+      url: 'http://localhost:11434',
+      model: 'qwen2.5:7b',
+      maxChars: 6000,      // how much story text goes into a summary request
+      translate: true,     // also use it for translating titles, blurbs and tags
+    },
   };
-  const settings = Object.assign({}, DEFAULTS, GM_getValue('settings', {}));
+  const stored = GM_getValue('settings', {});
+  const settings = Object.assign({}, DEFAULTS, stored);
+  settings.llm = Object.assign({}, DEFAULTS.llm, stored.llm || {});
   const saveSettings = () => GM_setValue('settings', settings);
 
   // Saved groups: one character / game / anything, with every tag that means it.
@@ -331,6 +345,16 @@
     return chromeTranslators[key];
   }
 
+  // Turn whatever a failed request hands back into a sentence.
+  function errText(e) {
+    if (!e) return 'Unknown error';
+    if (typeof e === 'string') return e;
+    if (e.message) return e.message;
+    if (e.status) return 'HTTP ' + e.status + (e.statusText ? ' ' + e.statusText : '');
+    if (e.error) return String(e.error);
+    try { return JSON.stringify(e).slice(0, 200); } catch (x) { return String(e); }
+  }
+
   function googleChunk(text) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
@@ -339,13 +363,19 @@
           encodeURIComponent(text),
         timeout: 15000,
         onload: (r) => {
+          if (r.status !== 200) {
+            reject(new Error('Google Translate answered HTTP ' + r.status +
+              (r.status === 429 ? ' (too many requests; wait a while, or switch translator in ⚙)' : '')));
+            return;
+          }
           try {
             const j = JSON.parse(r.responseText);
             resolve(j[0].map((x) => x[0]).join(''));
-          } catch (e) { reject(e); }
+          } catch (e) { reject(new Error('Google Translate sent back something unexpected')); }
         },
-        onerror: reject,
-        ontimeout: reject,
+        onerror: (r) => reject(new Error('Could not reach Google Translate' + (r && r.status ? ' (HTTP ' + r.status + ')' : '') +
+          '. Check that your userscript manager allowed translate.googleapis.com, and that nothing blocks it.')),
+        ontimeout: () => reject(new Error('Google Translate timed out')),
       });
     });
   }
@@ -364,10 +394,108 @@
     return out.join('\n');
   }
 
+  // ---------------------------------------------------------------- local LLM (Ollama, LM Studio, ...)
+  const llmOn = () => settings.llm.enabled;
+  let llmDownUntil = 0;
+  let llmLastError = '';
+
+  function gmJson(method, url, body, timeout) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method, url, timeout,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        data: body ? JSON.stringify(body) : undefined,
+        onload: (r) => {
+          if (r.status === 403 && settings.llm.api === 'ollama') {
+            reject(new Error('Ollama refused the request. Start Ollama with OLLAMA_ORIGINS=* set, then try again.'));
+            return;
+          }
+          if (r.status < 200 || r.status >= 300) {
+            reject(new Error('Local LLM answered HTTP ' + r.status + ': ' + String(r.responseText || '').slice(0, 160)));
+            return;
+          }
+          try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error('Local LLM sent back something that isn\'t JSON')); }
+        },
+        onerror: () => reject(new Error("Can't reach the local LLM at " + settings.llm.url + '. Is it running?')),
+        ontimeout: () => reject(new Error('The local LLM took too long to answer')),
+      });
+    });
+  }
+
+  let llmChain = Promise.resolve();
+  function llmChat(system, user) {
+    const run = async () => {
+      const c = settings.llm;
+      const base = c.url.replace(/\/+$/, '');
+      const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+      let out;
+      if (c.api === 'ollama') {
+        const j = await gmJson('POST', base + '/api/chat',
+          { model: c.model, messages, stream: false, options: { temperature: 0.2, num_ctx: 8192 } }, 240000);
+        out = j.message && j.message.content;
+      } else {
+        const j = await gmJson('POST', base.replace(/\/v1$/, '') + '/v1/chat/completions',
+          { model: c.model, messages, temperature: 0.2 }, 240000);
+        out = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+      }
+      if (!out) throw new Error('The local LLM returned an empty answer');
+      return out.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    };
+    const p = llmChain.then(run, run); // one request at a time
+    llmChain = p.catch(() => {});
+    return p;
+  }
+  async function llmModels() {
+    const base = settings.llm.url.replace(/\/+$/, '');
+    if (settings.llm.api === 'ollama') {
+      const j = await gmJson('GET', base + '/api/tags', null, 8000);
+      return (j.models || []).map((m) => m.name);
+    }
+    const j = await gmJson('GET', base.replace(/\/v1$/, '') + '/v1/models', null, 8000);
+    return (j.data || []).map((m) => m.id);
+  }
+
+  // Names that appear in `text`, so the model uses them instead of guessing.
+  function namesFor(text, extraTags) {
+    const map = Object.assign({}, learned, parseUserGlossary());
+    for (const t of extraTags || []) if (t.en) map[t.tag] = t.en;
+    const out = [];
+    for (const [jp, en] of Object.entries(map)) {
+      if (jp.length >= 2 && CJK.test(jp) && text.includes(jp) && jp !== en) out.push(jp + ' = ' + en);
+      if (out.length >= 60) break;
+    }
+    return out;
+  }
+  const LLM_RULES = 'You translate Japanese and Chinese fan fiction (titles, tags, blurbs, story text) into natural English. ' +
+    'Use the given name list exactly. Names already written in English stay as they are. ' +
+    'If you are not sure how a name is read, leave it in its original script instead of guessing.';
+
+  async function llmTranslate(text) {
+    const names = namesFor(text);
+    const user = (names.length ? 'Names:\n' + names.join('\n') + '\n\n' : '') +
+      'Translate into English. Keep the line breaks. Output only the translation.\n\n' + applyGlossary(text);
+    return llmChat(LLM_RULES, user);
+  }
+
   async function translateText(text) {
-    if (!text || !CJK.test(text) || settings.engine === 'off') return text;
-    const key = settings.engine + '|' + settings.glossaryVer + '.' + BUILTIN_VER + '|' + text;
+    if (!text || !CJK.test(text)) return text;
+    const useLlm = llmOn() && settings.llm.translate && Date.now() > llmDownUntil;
+    if (!useLlm && settings.engine === 'off') return text;
+    const key = (useLlm ? 'llm:' + settings.llm.model : settings.engine) + '|' + settings.glossaryVer + '.' + BUILTIN_VER + '|' + text;
     if (trCache[key]) return trCache[key].v;
+
+    if (useLlm) {
+      try {
+        const out = await llmTranslate(text);
+        trCache[key] = { v: out, t: Date.now() };
+        scheduleSave();
+        return out;
+      } catch (e) {
+        llmDownUntil = Date.now() + 60000; // don't keep waiting on it; use the normal translator for a minute
+        llmLastError = errText(e);
+        if (settings.engine === 'off') throw e;
+      }
+    }
 
     const pre = applyGlossary(text);
     let out = null;
@@ -382,6 +510,76 @@
     }
     if (out == null) out = await googleTranslate(pre);
 
+    trCache[key] = { v: out, t: Date.now() };
+    scheduleSave();
+    return out;
+  }
+
+  // ---------------------------------------------------------------- summaries (local LLM)
+  async function getContent(id) {
+    return enqueue(async () => {
+      const r = await fetch('/ajax/novel/' + id, { credentials: 'include' });
+      const j = await r.json();
+      if (j.error) throw new Error(j.message || 'Pixiv returned an error');
+      return j.body.content || '';
+    });
+  }
+  function splitPieces(content, kind) {
+    if (kind === 'chapters') {
+      const parts = content.split(/\[chapter:\s*[^\]]*\]/);
+      return parts.slice(countChars(parts[0]) > 200 ? 0 : 1);
+    }
+    if (kind === 'dividers') {
+      const pieces = [];
+      let cur = [];
+      for (const line of content.split('\n')) {
+        if (SEP_LINE.test(line.replace(/\s/g, ''))) { pieces.push(cur.join('\n')); cur = []; } else cur.push(line);
+      }
+      pieces.push(cur.join('\n'));
+      return pieces.filter((p) => countChars(p) > 50);
+    }
+    return content.split('[newpage]').filter((p) => countChars(p) > 50);
+  }
+  const plain = (s) => cleanMarkup(s).replace(/\[newpage\]|\[chapter:[^\]]*\]/g, '').replace(/\n{3,}/g, '\n\n').trim();
+
+  async function summarize(data) {
+    const key = 'sum|' + data.id + '|' + settings.llm.model + '|' + settings.llm.maxChars + '|' + settings.glossaryVer;
+    if (trCache[key]) return trCache[key].v;
+    const max = settings.llm.maxChars;
+    const tagLine = data.tags.map((t) => t.tag + (t.en ? ' (' + t.en + ')' : '')).join(', ');
+    let task;
+    let body = 'TITLE: ' + data.title + '\nTAGS: ' + tagLine + '\nDESCRIPTION: ' + (data.desc || '(none)') + '\n';
+    if (data.isSeries) {
+      task = 'This is a series. From its description and the episode blurbs, write 3-5 sentences on the premise, the main ' +
+        'characters and how the story develops, then one short line per episode, numbered.';
+      const eps = data.episodes.slice(0, 15);
+      for (let i = 0; i < eps.length; i++) {
+        let blurb = '';
+        try { blurb = (await getNovel(eps[i].id)).desc; } catch (e) { /* skip */ }
+        body += '\nEPISODE ' + (i + 1) + ': ' + eps[i].title + (blurb ? '\n' + blurb.slice(0, 600) : '');
+      }
+    } else {
+      const content = await getContent(data.id);
+      if (data.toc && data.toc.items.length > 1) {
+        const pieces = splitPieces(content, data.toc.kind);
+        const each = Math.max(300, Math.floor(max / pieces.length));
+        task = 'This is a collection of ' + pieces.length + ' separate pieces. Give one numbered line per piece, ' +
+          'each one or two sentences on who is in it and what happens.';
+        pieces.forEach((pc, i) => {
+          const title = data.toc.items[i] ? data.toc.items[i].title : '';
+          body += '\nPIECE ' + (i + 1) + (title ? ' — ' + title : '') + ':\n' + plain(pc).slice(0, each) + '\n';
+        });
+      } else {
+        task = 'Summarize this story in 3-5 sentences: the setup, the main characters and what happens. ' +
+          'Then add one short line starting "Themes:" with its notable themes and content.';
+        const txt = plain(content);
+        body += '\nSTORY TEXT' + (txt.length > max ? ' (beginning only)' : '') + ':\n' + txt.slice(0, max);
+      }
+    }
+    const names = namesFor(body, data.tags);
+    const user = (names.length ? 'Names:\n' + names.join('\n') + '\n\n' : '') + task +
+      ' Write in English. Output only the summary.\n\n' + applyGlossary(body);
+    const out = await llmChat(LLM_RULES, user);
     trCache[key] = { v: out, t: Date.now() };
     scheduleSave();
     return out;
@@ -630,7 +828,15 @@
   .pnp-err{color:#ff4060}
   .pnp-links{max-height:480px;overflow:auto}
   .pnp-subpanel{margin:8px 0 0;background:var(--pnp-bg);border:1px solid var(--pnp-line)}
-  .pnp-subpanel .pnp-gear{display:none}
+  .pnp-subpanel .pnp-gear,.pnp-subpanel .pnp-ai{display:none}
+  .pnp-btn.pnp-ai{background:transparent;color:var(--pnp-sub);border:1px solid var(--pnp-surface2)}
+  .pnp-btn.pnp-ai-on{color:#1db954;border-color:#1db954}
+  .pnp-summary{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--pnp-bg);border-left:3px solid var(--pnp-accent);white-space:pre-wrap}
+  .pnp-summary-h{font-weight:700;font-size:12px;color:var(--pnp-sub);margin-bottom:2px}
+  .pnp-popbar{display:flex;justify-content:flex-end;gap:6px;padding:8px 10px 0}
+  .pnp-popbar .pnp-btn{line-height:22px;padding:0 10px;background:var(--pnp-surface)}
+  .pnp-llmbox{margin:10px 0;padding:8px 12px;border-radius:8px;background:var(--pnp-surface)}
+  .pnp-llmbox label{margin:6px 0}
 
   /* buttons: Pixiv's pills */
   .pnp-btn{cursor:pointer;border:none;background:var(--pnp-surface2);color:var(--pnp-text);border-radius:999px;
@@ -643,7 +849,7 @@
   .pnp-gear{margin-left:auto;background:transparent;color:var(--pnp-sub);padding:0 6px}
 
   /* hover popup */
-  .pnp-pop{position:fixed;z-index:2147483000;width:440px;max-width:90vw;box-shadow:var(--pnp-shadow);border-radius:12px;
+  .pnp-pop{position:fixed;z-index:2147483000;width:460px;max-width:92vw;max-height:80vh;overflow:auto;box-shadow:var(--pnp-shadow);border-radius:12px;
     background:var(--pnp-bg) !important;color:var(--pnp-text) !important}
   .pnp-pop .pnp-panel{margin:0;background:var(--pnp-bg)}
 
@@ -743,12 +949,52 @@
     else if (data.series) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Part of a series'));
     if (data.chars) meta.appendChild(el('span', null, kfmt(data.chars) + ' chars' + (data.pages > 1 ? ' · ' + data.pages + ' pages' : '')));
     const trBtn = el('button', 'pnp-btn', 'Translate');
+    const aiPill = el('button', 'pnp-btn pnp-ai' + (llmOn() ? ' pnp-ai-on' : ''), llmOn() ? 'AI on' : 'AI off');
+    aiPill.title = llmOn() ? 'Local LLM is on: click to turn it off' : 'Local LLM is off: click to turn it on (set it up in ⚙)';
+    aiPill.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      settings.llm.enabled = !settings.llm.enabled;
+      llmDownUntil = 0;
+      saveSettings();
+      renderPanel(panel, data, root);
+    });
+    const sumBtn = el('button', 'pnp-btn pnp-primary', 'Summarize');
     const gear = el('button', 'pnp-btn pnp-gear', '⚙');
     gear.title = 'Pixiv Novel Peek settings';
     gear.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openSettings(); });
     meta.appendChild(trBtn);
+    if (llmOn()) meta.appendChild(sumBtn);
+    meta.appendChild(aiPill);
     meta.appendChild(gear);
     panel.appendChild(meta);
+    const sumBox = el('div', 'pnp-summary');
+    sumBox.style.display = 'none';
+    panel.appendChild(sumBox);
+    const showSummary = (text) => {
+      sumBox.textContent = '';
+      sumBox.appendChild(el('div', 'pnp-summary-h', 'Summary (local LLM)'));
+      sumBox.appendChild(el('div', null, text));
+      sumBox.style.display = '';
+    };
+    const cachedSum = trCache['sum|' + data.id + '|' + settings.llm.model + '|' + settings.llm.maxChars + '|' + settings.glossaryVer];
+    if (llmOn() && cachedSum) { showSummary(cachedSum.v); sumBtn.remove(); }
+    sumBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      sumBtn.disabled = true;
+      sumBtn.textContent = 'Summarizing…';
+      try {
+        showSummary(await summarize(data));
+        sumBtn.remove();
+      } catch (err) {
+        sumBtn.disabled = false;
+        sumBtn.textContent = 'Summarize';
+        sumBox.textContent = '';
+        sumBox.appendChild(el('div', 'pnp-err', errText(err)));
+        sumBox.style.display = '';
+      }
+    });
 
     // Title: always show the translation; show the full original when the
     // card has none (popups, linked novels) or cuts it off.
@@ -899,17 +1145,20 @@
           });
         }
         trBtn.remove();
+        if (llmOn() && settings.llm.translate && llmLastError && Date.now() < llmDownUntil) {
+          panel.appendChild(el('div', 'pnp-note', 'Local LLM unavailable, used the normal translator: ' + llmLastError));
+        }
       } catch (e) {
         trBtn.disabled = false;
         trBtn.textContent = 'Translate';
-        const err = el('div', 'pnp-err', String(e.message || e));
-        panel.appendChild(err);
+        panel.querySelectorAll(':scope > .pnp-err').forEach((x) => x.remove());
+        panel.appendChild(el('div', 'pnp-err', errText(e)));
       }
     }
     trBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); doTranslate(); });
 
     const hasCJK = CJK.test(data.title) || CJK.test(data.desc) || needMT.length || (data.toc && data.toc.items.some((i) => CJK.test(i.title)));
-    if (!hasCJK || settings.engine === 'off') trBtn.remove();
+    if (!hasCJK || (settings.engine === 'off' && !(llmOn() && settings.llm.translate))) trBtn.remove();
     else if (settings.autoTranslate) doTranslate();
   }
 
@@ -945,7 +1194,7 @@
     const key = String(id);
     (key.startsWith('s') ? getSeries(key.slice(1)) : getNovel(key)).then(
       (data) => renderPanel(panel, Object.assign({ id }, data), root),
-      (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + (e.message || e))); }
+      (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + errText(e))); }
     );
   }
 
@@ -985,21 +1234,46 @@
   let pop = null;
   let hoverTimer = null;
   function showPop(root, id) {
-    hidePop();
+    if (pop && pop.dataset.pinned) return; // a pinned popup stays until closed
+    hidePop(true);
     pop = el('div', 'pnp-pop');
+    const bar = el('div', 'pnp-popbar');
+    const pin = el('button', 'pnp-btn', 'Pin');
+    pin.title = 'Keep this open';
+    const x = el('button', 'pnp-btn', '×');
+    x.title = 'Close';
+    bar.append(pin, x);
     const panel = el('div', 'pnp-panel');
-    pop.appendChild(panel);
+    pop.append(bar, panel);
     document.body.appendChild(pop);
+    const thisPop = pop;
+    pin.addEventListener('click', () => {
+      thisPop.dataset.pinned = thisPop.dataset.pinned ? '' : '1';
+      pin.textContent = thisPop.dataset.pinned ? 'Pinned' : 'Pin';
+      pin.classList.toggle('pnp-primary', !!thisPop.dataset.pinned);
+    });
+    x.addEventListener('click', () => hidePop(true));
+    // beside the card if there's room, otherwise below or above it
     const r = root.getBoundingClientRect();
-    const left = Math.min(Math.max(8, r.left), window.innerWidth - Math.min(420, window.innerWidth * 0.9) - 8);
-    pop.style.left = left + 'px';
-    if (r.bottom + 260 < window.innerHeight) pop.style.top = (r.bottom + 6) + 'px';
-    else pop.style.bottom = (window.innerHeight - r.top + 6) + 'px';
+    const W2 = Math.min(460, window.innerWidth * 0.92);
+    if (r.right + 10 + W2 < window.innerWidth) { pop.style.left = (r.right + 10) + 'px'; pop.style.top = Math.max(8, Math.min(r.top, window.innerHeight - 320)) + 'px'; }
+    else if (r.left - 10 - W2 > 0) { pop.style.left = (r.left - 10 - W2) + 'px'; pop.style.top = Math.max(8, Math.min(r.top, window.innerHeight - 320)) + 'px'; }
+    else {
+      pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - W2 - 8)) + 'px';
+      if (r.bottom + 300 < window.innerHeight) pop.style.top = (r.bottom + 6) + 'px';
+      else pop.style.bottom = (window.innerHeight - r.top + 6) + 'px';
+    }
     pop.addEventListener('mouseenter', () => clearTimeout(hoverTimer));
-    pop.addEventListener('mouseleave', () => { hoverTimer = setTimeout(hidePop, 300); });
+    pop.addEventListener('mouseleave', () => { hoverTimer = setTimeout(() => hidePop(false), 350); });
     loadInto(panel, id, null);
   }
-  function hidePop() { if (pop) { pop.remove(); pop = null; } }
+  function hidePop(force) {
+    if (!pop) return;
+    if (pop.dataset.pinned && !force) return;
+    pop.remove();
+    pop = null;
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hidePop(true); });
 
   const currentId = () => (location.pathname.startsWith('/novel/show.php') ? new URLSearchParams(location.search).get('id') : null);
 
@@ -1036,14 +1310,15 @@
       root.dataset.pnpId = id;
 
       const width = root.getBoundingClientRect().width;
-      if (width && width < 300) {
+      if (settings.display === 'hover' || (width && width < 300)) {
         if (!root.dataset.pnpHover) {
           root.dataset.pnpHover = '1';
           root.addEventListener('mouseenter', () => {
+            if (root.querySelector(':scope > .pnp-panel')) return; // inline mode
             clearTimeout(hoverTimer);
-            hoverTimer = setTimeout(() => showPop(root, root.dataset.pnpId), 450);
+            hoverTimer = setTimeout(() => showPop(root, root.dataset.pnpId), 500);
           });
-          root.addEventListener('mouseleave', () => { clearTimeout(hoverTimer); hoverTimer = setTimeout(hidePop, 300); });
+          root.addEventListener('mouseleave', () => { clearTimeout(hoverTimer); hoverTimer = setTimeout(() => hidePop(false), 350); });
         }
         continue;
       }
@@ -1116,6 +1391,7 @@
     document.querySelectorAll('.pnp-tag-en').forEach((s) => s.remove());
     document.querySelectorAll('[data-pnp-tag]').forEach((a) => { delete a.dataset.pnpTag; a.classList.remove('pnp-dup'); });
     document.querySelectorAll('[data-pnp-id]').forEach((r) => { delete r.dataset.pnpId; });
+    hidePop(true);
     scan();
     scanTags();
   }
@@ -1151,6 +1427,86 @@
     autoLabel.appendChild(document.createTextNode(' Translate automatically (otherwise click Translate on each card)'));
     m.appendChild(autoLabel);
 
+    const dispLabel = el('label', null, 'Show novel info: ');
+    const disp = el('select');
+    for (const [v, t] of [['hover', 'In a popup when hovering a card (works with every layout)'], ['inline', 'In a box under each card']]) {
+      const o = el('option', null, t);
+      o.value = v;
+      if (settings.display === v) o.selected = true;
+      disp.appendChild(o);
+    }
+    dispLabel.appendChild(disp);
+    m.appendChild(dispLabel);
+
+    // local LLM
+    const llmBox = el('details', 'pnp-llmbox');
+    llmBox.open = settings.llm.enabled;
+    llmBox.appendChild(el('summary', null, 'Local LLM (summaries, better translation): ' + (settings.llm.enabled ? 'on' : 'off')));
+    const lOnL = el('label');
+    const lOn = el('input');
+    lOn.type = 'checkbox';
+    lOn.checked = settings.llm.enabled;
+    lOnL.append(lOn, document.createTextNode(' Use it (also switchable with the AI pill on any popup)'));
+    const lApiL = el('label', null, 'Server: ');
+    const lApi = el('select');
+    for (const [v, t] of [['ollama', 'Ollama'], ['openai', 'LM Studio / llama.cpp / KoboldCpp (OpenAI-compatible)']]) {
+      const o = el('option', null, t);
+      o.value = v;
+      if (settings.llm.api === v) o.selected = true;
+      lApi.appendChild(o);
+    }
+    lApiL.appendChild(lApi);
+    const lUrlL = el('label', null, 'Address: ');
+    const lUrl = el('input');
+    lUrl.value = settings.llm.url;
+    lUrl.style.width = '60%';
+    lUrlL.appendChild(lUrl);
+    lApi.addEventListener('change', () => {
+      if (lApi.value === 'ollama' && /:1234/.test(lUrl.value)) lUrl.value = 'http://localhost:11434';
+      if (lApi.value === 'openai' && /:11434/.test(lUrl.value)) lUrl.value = 'http://localhost:1234';
+    });
+    const lModL = el('label', null, 'Model: ');
+    const lMod = el('input');
+    lMod.value = settings.llm.model;
+    lMod.setAttribute('list', 'pnp-models');
+    const dl = el('datalist');
+    dl.id = 'pnp-models';
+    const lTest = el('button', 'pnp-btn', 'Test & list models');
+    const lStatus = el('span', 'pnp-note');
+    lModL.append(lMod, dl, document.createTextNode(' '), lTest, document.createTextNode(' '), lStatus);
+    lTest.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const saved = Object.assign({}, settings.llm);
+      Object.assign(settings.llm, { api: lApi.value, url: lUrl.value.trim(), model: lMod.value.trim() });
+      lStatus.textContent = 'Connecting…';
+      try {
+        const models = await llmModels();
+        dl.textContent = '';
+        for (const name of models) { const o = el('option'); o.value = name; dl.appendChild(o); }
+        lStatus.textContent = 'Connected. ' + models.length + ' model' + (models.length === 1 ? '' : 's') + ' found' +
+          (models.length && !models.includes(lMod.value.trim()) ? '; pick one from the Model list' : '') + '.';
+      } catch (err) { lStatus.textContent = errText(err); }
+      Object.assign(settings.llm, saved);
+    });
+    const lMaxL = el('label', null, 'Story text per summary (characters): ');
+    const lMax = el('input');
+    lMax.type = 'number';
+    lMax.min = '1000';
+    lMax.step = '1000';
+    lMax.value = settings.llm.maxChars;
+    lMax.style.width = '110px';
+    lMaxL.appendChild(lMax);
+    const lTrL = el('label');
+    const lTr = el('input');
+    lTr.type = 'checkbox';
+    lTr.checked = settings.llm.translate;
+    lTrL.append(lTr, document.createTextNode(' Also use it for translating titles, blurbs and tags (slower, better names)'));
+    llmBox.append(lOnL, lApiL, lUrlL, lModL, lMaxL, lTrL, el('div', 'pnp-note',
+      'Runs on your computer, free. For Japanese and Chinese, Qwen models work well (e.g. qwen2.5:7b, or 14b if you have the memory). ' +
+      'Ollama needs OLLAMA_ORIGINS=* set before starting it; in LM Studio, start the local server. ' +
+      'Known names (your groups, glossary and Pixiv\'s tag translations) are given to the model; it leaves unknown names untranslated.'));
+    m.appendChild(llmBox);
+
     m.appendChild(el('div', null, 'Your names and terms, one per line (these win over everything else). ' +
       'Put several tags for the same character on one line with | between them, and they will be merged on cards:'));
     const ta = el('textarea');
@@ -1180,6 +1536,12 @@
       if (ta.value !== settings.glossary) settings.glossaryVer++;
       settings.engine = eng.value;
       settings.autoTranslate = auto.checked;
+      settings.display = disp.value;
+      Object.assign(settings.llm, {
+        enabled: lOn.checked, api: lApi.value, url: lUrl.value.trim() || DEFAULTS.llm.url,
+        model: lMod.value.trim() || DEFAULTS.llm.model, maxChars: Math.max(1000, Number(lMax.value) || 6000), translate: lTr.checked,
+      });
+      llmDownUntil = 0;
       settings.glossary = ta.value;
       saveSettings();
       userGlossCache = null;
@@ -1654,4 +2016,10 @@
   GM_registerMenuCommand('Search', openSearch);
   GM_registerMenuCommand('Saved groups', () => openGroups());
   GM_registerMenuCommand('Settings', openSettings);
+  GM_registerMenuCommand('Local LLM on / off', () => {
+    settings.llm.enabled = !settings.llm.enabled;
+    llmDownUntil = 0;
+    saveSettings();
+    rerenderAll();
+  });
 })();
