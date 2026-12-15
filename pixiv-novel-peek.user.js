@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.4.0
+// @version      1.5.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -546,6 +546,13 @@
   .pnp-search-in{width:100%;box-sizing:border-box;font-size:14px;padding:6px;margin:8px 0 4px}
   .pnp-modal .pnp-search-q{height:90px}
   .pnp-fams{margin-bottom:8px}
+  .pnp-add{cursor:pointer;border:1px solid rgba(127,127,127,.5);background:transparent;color:inherit;border-radius:50%;
+    width:16px;height:16px;line-height:13px;font-size:12px;padding:0;margin:0 4px 0 2px;vertical-align:middle;opacity:.55}
+  .pnp-add:hover{opacity:1;border-color:#0096fa;color:#0096fa}
+  .pnp-addmenu{position:fixed;z-index:2147483500;display:flex;flex-direction:column;gap:5px;padding:10px;border-radius:8px;
+    box-shadow:0 6px 24px rgba(0,0,0,.35);width:280px;font-size:12px}
+  .pnp-addmenu .pnp-btn{text-align:left;line-height:22px;font-size:12px}
+  .pnp-addmenu-h{font-weight:700}
   .pnp-search-btn{position:fixed;right:14px;bottom:14px;z-index:2147483000;background:#0096fa;color:#fff;border:none;
     font-size:12px;line-height:28px;padding:0 12px;border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.3)}
   `;
@@ -1101,6 +1108,109 @@
     document.body.appendChild(bg);
     inp.focus();
   }
+
+  // ---------------------------------------------------------------- "+" on search pages
+  // Turns "(a OR b) c -d" into [{neg:false, terms:[a,b]}, {neg:false, terms:[c]}, {neg:true, terms:[d]}] and back.
+  function parseQuery(q) {
+    const fams = [];
+    const re = /(-?)\(([^)]*)\)|(\S+)/g;
+    let m;
+    while ((m = re.exec(q))) {
+      if (m[2] != null) {
+        fams.push({ neg: !!m[1], terms: m[2].split(/\s+OR\s+|\s+or\s+/).map((x) => x.trim()).filter(Boolean) });
+      } else if (m[3] !== 'OR') {
+        const neg = m[3].startsWith('-');
+        fams.push({ neg, terms: [neg ? m[3].slice(1) : m[3]] });
+      }
+    }
+    return fams;
+  }
+  function serializeQuery(fams) {
+    const parts = [];
+    for (const f of fams) {
+      if (f.neg) for (const t of f.terms) parts.push('-' + t);
+      else parts.push(f.terms.length > 1 ? '(' + f.terms.join(' OR ') + ')' : f.terms[0]);
+    }
+    return parts.join(' ');
+  }
+  function currentSearch() {
+    const m = location.pathname.match(/^\/tags\/([^/]+)(\/[^/]*)?/);
+    if (!m) return null;
+    try { return { query: decodeURIComponent(m[1]), section: m[2] || '' }; } catch (e) { return null; }
+  }
+  function goSearch(query, section) {
+    location.href = '/tags/' + encodeURIComponent(query) + (section || '') + location.search;
+  }
+  function rememberAlias(tag, fam) {
+    const canon = canonicalTag(fam.terms[0]) || fam.terms.find((t) => !CJK.test(t)) || fam.terms[0];
+    if (canonicalTag(tag) === canon) return;
+    settings.glossary = settings.glossary.replace(/\s*$/, '') + '\n' + tag + ' = ' + canon;
+    settings.glossaryVer++;
+    saveSettings();
+    glossaryList = null;
+    normIndex = null;
+  }
+
+  let addMenu = null;
+  function closeAddMenu() { if (addMenu) { addMenu.remove(); addMenu = null; } }
+  document.addEventListener('click', (e) => { if (addMenu && !addMenu.contains(e.target) && !e.target.closest('.pnp-add')) closeAddMenu(); });
+
+  function openAddMenu(btn, tag) {
+    closeAddMenu();
+    const cur = currentSearch();
+    if (!cur) return;
+    const fams = parseQuery(cur.query);
+    addMenu = el('div', 'pnp-addmenu');
+    const bgc = getComputedStyle(document.body).backgroundColor;
+    addMenu.style.background = (!bgc || bgc === 'rgba(0, 0, 0, 0)') ? '#fff' : bgc;
+    addMenu.style.color = getComputedStyle(document.body).color;
+    addMenu.appendChild(el('div', 'pnp-addmenu-h', tag));
+    const remLabel = el('label', 'pnp-note');
+    const rem = el('input');
+    rem.type = 'checkbox';
+    rem.checked = true;
+    remLabel.append(rem, document.createTextNode(' Remember as an alias (for alias search and merging)'));
+    fams.forEach((f, i) => {
+      if (f.neg) return;
+      const name = canonicalTag(f.terms[0]) || f.terms[0];
+      const b = el('button', 'pnp-btn', 'OR with ' + name + (f.terms.length > 1 ? ' (' + f.terms.length + ' tags)' : ''));
+      b.addEventListener('click', () => {
+        if (rem.checked) rememberAlias(tag, f);
+        fams[i].terms.push(tag);
+        goSearch(serializeQuery(fams), cur.section);
+      });
+      addMenu.appendChild(b);
+    });
+    const andBtn = el('button', 'pnp-btn', 'Add as a new required term');
+    andBtn.addEventListener('click', () => { fams.push({ neg: false, terms: [tag] }); goSearch(serializeQuery(fams), cur.section); });
+    const notBtn = el('button', 'pnp-btn', 'Exclude');
+    notBtn.addEventListener('click', () => { fams.push({ neg: true, terms: [tag] }); goSearch(serializeQuery(fams), cur.section); });
+    addMenu.append(andBtn, notBtn, remLabel);
+    document.body.appendChild(addMenu);
+    const r = btn.getBoundingClientRect();
+    addMenu.style.left = Math.min(r.left, window.innerWidth - 300) + 'px';
+    addMenu.style.top = (r.bottom + 4) + 'px';
+  }
+
+  function scanAddButtons() {
+    const cur = currentSearch();
+    if (!cur) return;
+    const inQuery = new Set(parseQuery(cur.query).flatMap((f) => f.terms.map((t) => t.toLowerCase())));
+    for (const a of document.querySelectorAll('a[href*="/tags/"]')) {
+      if (a.dataset.pnpAdd || a.closest('.pnp-panel, .pnp-modal-bg, .pnp-pop, .pnp-addmenu')) continue;
+      const tag = tagFromHref(a.getAttribute('href'));
+      if (!tag || /\s/.test(tag) || inQuery.has(tag.toLowerCase())) continue;
+      if (!a.textContent.trim()) continue;
+      a.dataset.pnpAdd = '1';
+      const b = el('button', 'pnp-add', '+');
+      b.title = 'Add "' + tag + '" to this search';
+      b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openAddMenu(b, tag); });
+      a.insertAdjacentElement('afterend', b);
+    }
+  }
+  new MutationObserver(() => { clearTimeout(scanAddButtons.t); scanAddButtons.t = setTimeout(scanAddButtons, 350); })
+    .observe(document.body, { childList: true, subtree: true });
+  scanAddButtons();
 
   const searchBtn = el('button', 'pnp-btn pnp-search-btn', 'Alias search');
   searchBtn.addEventListener('click', openSearch);
