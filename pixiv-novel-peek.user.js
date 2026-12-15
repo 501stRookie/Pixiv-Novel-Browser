@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.14.0
+// @version      1.15.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -1562,6 +1562,25 @@
   // English names + merging for tag links anywhere on Pixiv (artworks too).
   const mtQueue = new Map(); // tag -> [spans]
   let mtTimer = null;
+  // Pixiv shows its own English name next to many tags (inside the link, or as
+  // the next element). Returns that name and the element it's in, if any.
+  const looksLikeName = (t) => t && t.length <= 80 && /[A-Za-z]/.test(t) && !CJK.test(t) && !t.startsWith('#') && !/^\+$/.test(t);
+  function pixivOwnName(a, tag) {
+    const own = a.cloneNode(true);
+    own.querySelectorAll('.pnp-tag-en').forEach((x) => x.remove());
+    const inside = own.textContent.replace(/^#/, '').replace(tag, '').trim();
+    if (inside && looksLikeName(inside) && inside !== tag) return { en: inside, after: a };
+    const cands = [a.nextElementSibling];
+    if (a.parentElement && a.parentElement.children.length === 1) cands.push(a.parentElement.nextElementSibling);
+    for (const sib of cands) {
+      if (!sib || sib.classList.contains('pnp-add') || sib.classList.contains('pnp-tag-en')) continue;
+      if (sib.matches('a[href*="/tags/"]') && tagFromHref(sib.getAttribute('href')) !== tag) continue;
+      const t = sib.textContent.trim();
+      if (looksLikeName(t)) return { en: t, after: sib };
+    }
+    return null;
+  }
+
   function scanTags() {
     const byBox = new Map();
     for (const a of document.querySelectorAll('a[href*="/tags/"]')) {
@@ -1574,9 +1593,12 @@
       a.dataset.pnpTag = '1';
       const span = el('span', 'pnp-tag-en');
       a.appendChild(span);
-      const en = canonicalTag(tag);
+      const shown = pixivOwnName(a, tag);
+      if (shown && CJK.test(tag)) learnFromTags([{ tag, en: shown.en }]); // Pixiv's name is the right one: remember it
+      const en = canonicalTag(tag) || (shown && shown.en);
       if (en) {
-        if (en !== tag) span.textContent = en;
+        // label only when Pixiv shows nothing, or when your group renames it
+        if (en !== tag && (!shown || groupKey(en) !== groupKey(shown.en))) span.textContent = en;
         const box = (a.parentElement && a.parentElement.parentElement) || a.parentElement;
         const key = groupKey(en);
         if (!byBox.has(box)) byBox.set(box, new Map());
@@ -1586,7 +1608,7 @@
           a.classList.add('pnp-dup');
           a.title = 'Same as ' + seen.get(key);
         } else seen.set(key, en);
-      } else if (CJK.test(tag) && settings.engine !== 'off' && settings.autoTranslate) {
+      } else if (CJK.test(tag) && !shown && settings.engine !== 'off' && settings.autoTranslate) {
         if (!mtQueue.has(tag)) mtQueue.set(tag, []);
         mtQueue.get(tag).push(span);
       }
@@ -2198,11 +2220,15 @@
       const tag = tagFromHref(a.getAttribute('href'));
       if (!tag || /\s/.test(tag) || inQuery.has(tag.toLowerCase())) continue;
       if (!a.textContent.trim()) continue;
+      // Pixiv's English name is often a second link to the same tag: one + per tag
+      const prev = a.previousElementSibling;
+      if (prev && prev.matches('a[href*="/tags/"]') && tagFromHref(prev.getAttribute('href')) === tag) continue;
       a.dataset.pnpAdd = '1';
       const b = el('button', 'pnp-add', '+');
       b.title = 'Add "' + tag + '" to this search';
       b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openAddMenu(b, tag); });
-      a.insertAdjacentElement('afterend', b);
+      const shown = pixivOwnName(a, tag);
+      (shown && shown.after !== a ? shown.after : a).insertAdjacentElement('afterend', b);
     }
   }
   new MutationObserver(() => { clearTimeout(scanAddButtons.t); scanAddButtons.t = setTimeout(scanAddButtons, 350); })
