@@ -10,6 +10,12 @@ A free userscript that makes Pixiv novel listings easier to browse. No paid APIs
 - **List-style novels.** When a novel is a list of links to other Pixiv novels, each linked novel gets its own entry with title, length, tags and description.
 - **Narrow cards** (carousels, cover grids) show the same info in a popup when you hover.
 
+## Across all of Pixiv
+- **Tag names everywhere.** Tag links on any page (artworks, manga, novels) get their English name. Tags naming the same character or game are merged: the first shows the name, the rest are dimmed.
+- **Learns aliases as you browse.** Pixiv's own data includes tag translations, often linking a Japanese tag to its Chinese spellings. The script picks these up from every page you visit, so new characters link up without you listing them.
+- **Alias search** (button at bottom right). Type `Yixuan, ZZZ, -BL` and it builds `(all Yixuan tags) (all ZZZ tags) -BL tags` as a Pixiv search for novels, artworks or both. **Find more aliases** asks Pixiv for related tags with the same English name.
+- **Your glossary.** `a | b | c = Name` merges tags Pixiv hasn't linked.
+
 ## Translation (free)
 - **Auto** (default): Chrome's built-in on-device translator if its language model is already downloaded, otherwise Google Translate's free endpoint.
 - **Chrome only**: waits for the model to download the first time.

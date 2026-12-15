@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.2.0
-// @description  Shows descriptions, English tags and a contents list on Pixiv novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
+// @version      1.4.0
+// @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -223,8 +223,61 @@
         changed = true;
       }
     }
-    if (changed) { glossaryList = null; normIndex = null; }
+    if (changed) { glossaryList = null; normIndex = null; scheduleSave(); }
   }
+
+  // Pixiv's search and work data carry "tagTranslation" maps like
+  //   { "イーシェン": { en: "Yixuan", zh: "仪玄", zh_tw: "儀玄", romaji: "..." } }
+  // The zh / zh_tw entries are usually the Chinese tags for the same thing,
+  // so they get the same English name: that's how unseen aliases link up.
+  function learnFromAny(obj, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 8) return;
+    if (Array.isArray(obj)) {
+      for (const x of obj) {
+        if (x && typeof x === 'object' && typeof x.tag === 'string' && x.translation && x.translation.en) {
+          learnFromTags([{ tag: x.tag, en: x.translation.en }]);
+        } else learnFromAny(x, depth + 1);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'tagTranslation' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const pairs = [];
+        for (const [tag, tr] of Object.entries(v)) {
+          if (!tr || !tr.en || CJK.test(tr.en)) continue;
+          pairs.push({ tag, en: tr.en });
+          for (const alt of [tr.zh, tr.zh_tw]) if (alt && CJK.test(alt)) pairs.push({ tag: alt, en: tr.en });
+        }
+        learnFromTags(pairs);
+      } else if (v && typeof v === 'object') learnFromAny(v, depth + 1);
+    }
+  }
+
+  // Watch the page's own requests to Pixiv's data API.
+  try {
+    const origFetch = W.fetch;
+    if (origFetch && !W.__pnpWrapped) {
+      W.__pnpWrapped = true;
+      W.fetch = function (input, init) {
+        const p = origFetch.apply(this, arguments);
+        try {
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (url.includes('/ajax/')) {
+            p.then((r) => r.clone().json()).then((j) => learnFromAny(j)).catch(() => {});
+          }
+        } catch (e) { /* ignore */ }
+        return p;
+      };
+    }
+  } catch (e) { /* page fetch not reachable; learning from our own requests still works */ }
+  // ... and the data embedded in the first page load
+  setTimeout(() => {
+    for (const sel of ['#meta-preload-data', '#__NEXT_DATA__']) {
+      const n = document.querySelector(sel);
+      if (!n) continue;
+      try { learnFromAny(JSON.parse(n.getAttribute('content') || n.textContent)); } catch (e) { /* ignore */ }
+    }
+  }, 0);
 
   // ---------------------------------------------------------------- translation
   function detectLang(text) {
@@ -421,6 +474,7 @@
       const j = await r.json();
       if (j.error) throw new Error(j.message || 'Pixiv returned an error');
       const b = j.body;
+      learnFromAny(b);
       const tags = ((b.tags && b.tags.tags) || []).map((t) => ({
         tag: t.tag,
         en: (t.translation && t.translation.en) || null,
@@ -489,6 +543,11 @@
   .pnp-modal .pnp-row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   .pnp-modal .pnp-btn{font-size:13px;line-height:26px;padding:0 12px;border-color:#999}
   .pnp-note{opacity:.7;font-size:12px}
+  .pnp-search-in{width:100%;box-sizing:border-box;font-size:14px;padding:6px;margin:8px 0 4px}
+  .pnp-modal .pnp-search-q{height:90px}
+  .pnp-fams{margin-bottom:8px}
+  .pnp-search-btn{position:fixed;right:14px;bottom:14px;z-index:2147483000;background:#0096fa;color:#fff;border:none;
+    font-size:12px;line-height:28px;padding:0 12px;border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.3)}
   `;
   document.head.appendChild(style);
 
@@ -798,10 +857,59 @@
     }
   }
 
+  // English names + merging for tag links anywhere on Pixiv (artworks too).
+  const mtQueue = new Map(); // tag -> [spans]
+  let mtTimer = null;
+  function scanTags() {
+    const byBox = new Map();
+    for (const a of document.querySelectorAll('a[href*="/tags/"]')) {
+      if (a.dataset.pnpTag || a.closest('.pnp-panel, .pnp-modal-bg, .pnp-pop')) continue;
+      if (a.querySelector('.pnp-tag-en')) { a.dataset.pnpTag = '1'; continue; }
+      const tag = tagFromHref(a.getAttribute('href'));
+      if (!tag || /\s/.test(tag)) continue; // multi-word searches, not tags
+      const text = a.textContent.replace(/^#/, '').trim();
+      if (!text || !text.includes(tag.slice(0, Math.min(tag.length, 4)))) continue; // image links etc.
+      a.dataset.pnpTag = '1';
+      const span = el('span', 'pnp-tag-en');
+      a.appendChild(span);
+      const en = canonicalTag(tag);
+      if (en) {
+        if (en !== tag) span.textContent = en;
+        const box = (a.parentElement && a.parentElement.parentElement) || a.parentElement;
+        const key = groupKey(en);
+        if (!byBox.has(box)) byBox.set(box, new Map());
+        const seen = byBox.get(box);
+        if (seen.has(key)) {
+          span.textContent = '';
+          a.classList.add('pnp-dup');
+          a.title = 'Same as ' + seen.get(key);
+        } else seen.set(key, en);
+      } else if (CJK.test(tag) && settings.engine !== 'off' && settings.autoTranslate) {
+        if (!mtQueue.has(tag)) mtQueue.set(tag, []);
+        mtQueue.get(tag).push(span);
+      }
+    }
+    if (mtQueue.size) { clearTimeout(mtTimer); mtTimer = setTimeout(flushTagMT, 600); }
+  }
+  async function flushTagMT() {
+    const batch = [...mtQueue.entries()].slice(0, 40);
+    for (const [tag] of batch) mtQueue.delete(tag);
+    try {
+      const tr = await translateMany(batch.map(([tag]) => tag));
+      batch.forEach(([, spans], i) => spans.forEach((sp) => {
+        sp.textContent = '≈' + tr[i];
+        sp.classList.add('pnp-mt');
+        sp.title = 'Machine guess (no Pixiv translation for this tag)';
+      }));
+    } catch (e) { /* leave untranslated */ }
+    if (mtQueue.size) mtTimer = setTimeout(flushTagMT, 600);
+  }
+
   let scanTimer = null;
-  new MutationObserver(() => { clearTimeout(scanTimer); scanTimer = setTimeout(scan, 300); })
+  new MutationObserver(() => { clearTimeout(scanTimer); scanTimer = setTimeout(() => { scan(); scanTags(); }, 300); })
     .observe(document.body, { childList: true, subtree: true });
   scan();
+  scanTags();
 
   // ---------------------------------------------------------------- settings dialog
   function rerenderAll() {
@@ -809,8 +917,10 @@
     normIndex = null;
     document.querySelectorAll('.pnp-panel').forEach((p) => p.remove());
     document.querySelectorAll('.pnp-tag-en').forEach((s) => s.remove());
+    document.querySelectorAll('[data-pnp-tag]').forEach((a) => { delete a.dataset.pnpTag; a.classList.remove('pnp-dup'); });
     document.querySelectorAll('[data-pnp-id]').forEach((r) => { delete r.dataset.pnpId; });
     scan();
+    scanTags();
   }
 
   function openSettings() {
@@ -881,5 +991,121 @@
     document.body.appendChild(bg);
   }
 
+  // ---------------------------------------------------------------- alias search
+  // Every tag known to mean the same thing as `term`: your glossary lines,
+  // names picked up from Pixiv's tag translations, and the built-in groups.
+  function aliasesFor(term) {
+    const t = term.trim();
+    const canon = canonicalTag(t) || t;
+    const key = groupKey(canon);
+    const out = new Set([t]);
+    const consider = (k, v) => { if (groupKey(v) === key) out.add(k); };
+    for (const [k, v] of Object.entries(parseUserGlossary())) consider(k, v);
+    for (const [k, v] of Object.entries(learned)) consider(k, v);
+    for (const [k, v] of Object.entries(BUILTIN)) consider(k, v);
+    out.add(canon);
+    // Pixiv tags can't contain spaces: "Honkai: Star Rail" -> "HonkaiStarRail"
+    const cleaned = new Map(); // Pixiv search ignores letter case
+    for (const a of out) {
+      const c = a.replace(/[\s:：]+/g, '');
+      if (c && !cleaned.has(c.toLowerCase())) cleaned.set(c.toLowerCase(), c);
+    }
+    return { canon, aliases: [...cleaned.values()] };
+  }
+  function buildQuery(input) {
+    const families = input.split(/[,，、+]/).map((x) => x.trim()).filter(Boolean);
+    const parts = families.map((f) => {
+      if (/^-/.test(f)) { // "-term": exclude every alias
+        return aliasesFor(f.slice(1)).aliases.map((a) => '-' + a).join(' ');
+      }
+      const al = aliasesFor(f).aliases;
+      return al.length > 1 ? '(' + al.join(' OR ') + ')' : al[0];
+    });
+    return parts.join(' ');
+  }
+
+  function openSearch() {
+    if (document.querySelector('.pnp-modal-bg')) return;
+    const bg = el('div', 'pnp-modal-bg');
+    const m = el('div', 'pnp-modal');
+    bg.appendChild(m);
+    m.appendChild(el('h3', null, 'Alias search'));
+    m.appendChild(el('div', null, 'Names to search for, separated by commas. Each name matches any of its aliases; ' +
+      'every name must match. Put - in front of a name to exclude it. Example: Yixuan, ZZZ, -BL'));
+    const inp = el('input', 'pnp-search-in');
+    inp.type = 'text';
+    inp.value = GM_getValue('lastSearch', '');
+    m.appendChild(inp);
+    const fam = el('div', 'pnp-note pnp-fams');
+    m.appendChild(fam);
+    m.appendChild(el('div', null, 'Pixiv query (you can edit it):'));
+    const q = el('textarea', 'pnp-search-q');
+    m.appendChild(q);
+    const row = el('div', 'pnp-row');
+    const cancel = el('button', 'pnp-btn', 'Cancel');
+    const where = el('select');
+    for (const [v, t] of [['novels', 'Novels'], ['artworks', 'Illustrations & manga'], ['', 'Everything']]) {
+      const o = el('option', null, t);
+      o.value = v;
+      if (GM_getValue('searchWhere', 'novels') === v) o.selected = true;
+      where.appendChild(o);
+    }
+    const more = el('button', 'pnp-btn', 'Find more aliases');
+    more.title = 'Ask Pixiv which related tags translate to the same name';
+    const go = el('button', 'pnp-btn', 'Search');
+    row.append(more, where, cancel, go);
+    m.appendChild(row);
+
+    const update = () => {
+      q.value = buildQuery(inp.value);
+      fam.textContent = inp.value.split(/[,，、+]/).map((x) => x.trim()).filter(Boolean).map((f) => {
+        const neg = f.startsWith('-');
+        const r = aliasesFor(neg ? f.slice(1) : f);
+        return (neg ? 'not ' : '') + r.canon + ': ' + r.aliases.length + ' tag' + (r.aliases.length === 1 ? '' : 's');
+      }).join('  ·  ');
+    };
+    inp.addEventListener('input', update);
+    update();
+    const close = () => bg.remove();
+    bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
+    cancel.addEventListener('click', close);
+    const run = () => {
+      const query = q.value.trim();
+      if (!query) return;
+      GM_setValue('lastSearch', inp.value);
+      GM_setValue('searchWhere', where.value);
+      location.href = '/tags/' + encodeURIComponent(query) + (where.value ? '/' + where.value : '');
+    };
+    go.addEventListener('click', run);
+    more.addEventListener('click', async () => {
+      more.disabled = true;
+      more.textContent = 'Asking Pixiv…';
+      const families = inp.value.split(/[,，、+]/).map((x) => x.replace(/^-/, '').trim()).filter(Boolean);
+      for (const f of families) {
+        // look up the family's CJK spellings; their search data lists related tags with translations
+        const probes = aliasesFor(f).aliases.filter((a) => CJK.test(a)).slice(0, 3);
+        if (!probes.length) probes.push(f);
+        for (const probe of probes) {
+          try {
+            const r = await enqueue(() => fetch('/ajax/search/novels/' + encodeURIComponent(probe) +
+              '?word=' + encodeURIComponent(probe) + '&order=date_d&mode=all&p=1&s_mode=s_tag', { credentials: 'include' }));
+            learnFromAny(await r.json());
+          } catch (e) { /* keep going */ }
+        }
+      }
+      more.disabled = false;
+      more.textContent = 'Find more aliases';
+      update();
+    });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+    document.body.appendChild(bg);
+    inp.focus();
+  }
+
+  const searchBtn = el('button', 'pnp-btn pnp-search-btn', 'Alias search');
+  searchBtn.addEventListener('click', openSearch);
+  document.body.appendChild(searchBtn);
+
+  GM_registerMenuCommand('Alias search', openSearch);
   GM_registerMenuCommand('Settings', openSettings);
 })();
