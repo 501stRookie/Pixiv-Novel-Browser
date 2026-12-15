@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.0.0
+// @version      1.2.0
 // @description  Shows descriptions, English tags and a contents list on Pixiv novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -22,7 +22,12 @@
   const DEFAULTS = {
     engine: 'auto',        // auto | chrome | google | off
     autoTranslate: true,   // translate as soon as a card loads
-    glossary: '',          // "日本語 = English" one per line
+    glossary: [            // "日本語 = English" one per line; "a | b | c = English" for many tags of one thing
+      '# One character, many tags: list every variant on the left, separated by |',
+      'イーシェン | 仪玄 | 儀玄 | Yixuan = Yixuan',
+      'レミエール | レミエール・ダン | RemielleDan | Remielle | 蕾米埃尔 | ラミル = Remielle',
+      '知更鸟 | ロビン | Robin = Robin',
+    ].join('\n'),
     glossaryVer: 0,
   };
   const settings = Object.assign({}, DEFAULTS, GM_getValue('settings', {}));
@@ -62,16 +67,139 @@
   const KANA = /[぀-ヿ]/;
   let glossaryList = null; // [[jp, en], ...] longest first
 
+  // Fandom shorthand that machine translation gets wrong. Used for exact tag
+  // matches and 【bracket】 labels; entries of 3+ characters are also swapped
+  // into titles and descriptions before translating.
+  const BUILTIN_VER = 3;
+  const BUILTIN = {
+    // Japanese
+    '腐向け': 'BL', '腐': 'BL', '夢小説': 'reader-insert', '夢': 'reader-insert', '夢主': 'reader-insert heroine',
+    '名前変換': 'name-changeable reader-insert', '女体化': 'genderswap (to female)', '先天性女体化': 'born-female genderswap',
+    'にょた': 'genderswap (to female)', '男体化': 'genderswap (to male)', '現パロ': 'modern AU', '学パロ': 'school AU',
+    '転生パロ': 'reincarnation AU', '転生': 'reincarnation', 'パロ': 'AU', '死ネタ': 'character death',
+    '年齢操作': 'age-swap', '幼児化': 'de-aged', '記憶喪失': 'amnesia', '捏造': 'headcanon', '捏造設定': 'headcanon worldbuilding',
+    '自己解釈': 'personal interpretation', '片思い': 'one-sided love', '片想い': 'one-sided love', '両片思い': 'mutual pining',
+    '両片想い': 'mutual pining', '両想い': 'mutual love', '付き合ってない': 'not dating', '付き合ってる': 'dating',
+    'オメガバース': 'omegaverse', '獣化': 'animal transformation', '擬人化': 'humanized', 'モブ': 'mob (side character)',
+    '左右固定': 'fixed top/bottom', 'リバ': 'switch (reversible pairing)', '総受け': 'everyone × character',
+    '短編': 'short story', '短編集': 'short story collection', '長編': 'long story', '中編': 'medium-length story',
+    '連載': 'serialized', '完結': 'complete', '未完': 'unfinished', '再録': 'reprint', 'ログ': 'log (collected short posts)',
+    'まとめ': 'compilation', '詰め合わせ': 'assortment', '小話': 'short piece', '加筆修正': 'revised',
+    '前編': 'part 1', '後編': 'final part', '番外編': 'side story', '本編': 'main story', '書き下ろし': 'new content',
+    'サンプル': 'sample', '新刊': 'new book', '既刊': 'previous book', '進捗': 'WIP', '続き': 'continuation',
+    'ハピエン': 'happy ending', 'メリバ': 'bittersweet ending', 'バドエン': 'bad ending', '救済': 'fix-it',
+    '闇堕ち': 'corruption arc', 'ヤンデレ': 'yandere', 'ツンデレ': 'tsundere', '溺愛': 'doting', '執着': 'obsessive',
+    '監禁': 'confinement', '嫉妬': 'jealousy', 'すれ違い': 'misunderstandings', 'ギャグ': 'comedy', 'シリアス': 'serious',
+    '甘々': 'sweet', '切ない': 'bittersweet', 'ほのぼの': 'slice of life', 'ハッピーエンド': 'happy ending',
+    'クロスオーバー': 'crossover', 'オリジナル': 'original', 'オリキャラ': 'OC', '二次創作': 'fanfic',
+    // Chinese
+    '同人': 'fanfic', '原创': 'original', '短篇': 'short story', '合集': 'collection', '完结': 'complete', '连载': 'serialized',
+    '番外': 'side story', '现pa': 'modern AU', '校园pa': 'school AU', '性转': 'genderswap', '年下': 'younger partner',
+    '年上': 'older partner', '双向暗恋': 'mutual pining', '暗恋': 'secret crush', '刀': 'angst', '糖': 'fluff',
+    '甜文': 'fluff', '虐': 'angst', '梦向': 'reader-insert', '梦女': 'reader-insert', '女主': 'female lead',
+    '男主': 'male lead', '乙女向': 'otome', '中篇': 'medium-length story', '长篇': 'long story', '一发完': 'oneshot',
+    '破镜重圆': 'reunion', '先婚后爱': 'marriage first, love later', '追妻火葬场': 'groveling', '欢喜冤家': 'bickering lovers',
+  };
+
+  // Games and franchises that Pixiv tags under several names.
+  const GROUPS = {
+    'Honkai: Star Rail': ['崩壊：スターレイル', '崩壊:スターレイル', '崩壊スターレイル', 'スターレイル', '崩スタ', 'スタレ',
+      '崩坏：星穹铁道', '崩坏:星穹铁道', '崩坏星穹铁道', '星穹铁道', '星铁', '崩壞：星穹鐵道', '星穹鐵道', 'Honkai: Star Rail', 'HSR'],
+    'Zenless Zone Zero': ['ゼンレスゾーンゼロ', 'ゼンゼロ', '绝区零', '絕區零', 'Zenless Zone Zero', 'ZZZ'],
+    'Genshin Impact': ['原神', 'Genshin Impact', 'Genshin'],
+    'Blue Archive': ['ブルーアーカイブ', 'ブルアカ', '碧蓝档案', '蔚蓝档案', '蔚藍檔案', 'Blue Archive'],
+    'Wuthering Waves': ['鳴潮', '鸣潮', 'Wuthering Waves'],
+    'Honkai Impact 3rd': ['崩壊3rd', '崩坏3', '崩坏三', '崩壞3rd', 'Honkai Impact 3rd'],
+    'Arknights': ['アークナイツ', 'アクナイ', '明日方舟', 'Arknights'],
+    'Umamusume': ['ウマ娘', 'ウマ娘プリティーダービー', '赛马娘', '賽馬娘', 'Umamusume'],
+    'Fate/Grand Order': ['FGO', 'Fate/GrandOrder', 'Fate/Grand Order', '命运冠位指定'],
+    'Jujutsu Kaisen': ['呪術廻戦', '咒术回战', '咒術迴戰', 'Jujutsu Kaisen'],
+    'Project Sekai': ['プロセカ', 'プロジェクトセカイ', '世界计划', 'Project Sekai'],
+  };
+  for (const [canon, aliases] of Object.entries(GROUPS)) for (const a of aliases) BUILTIN[a] = canon;
+
+  // "Remielle Dan", "RemielleDan" and "remielle dan" all compare equal
+  const normKey = (s) => String(s).toLowerCase().replace(/[\s・·:：_\-－.]/g, '');
+  let normIndex = null; // normKey -> canonical display name
+  function getNormIndex() {
+    if (!normIndex) {
+      normIndex = new Map();
+      const add = (k, v) => { if (!normIndex.has(normKey(k))) normIndex.set(normKey(k), v); };
+      for (const [k, v] of Object.entries(parseUserGlossary())) add(k, v);
+      for (const [k, v] of Object.entries(learned)) add(k, v);
+      for (const [k, v] of Object.entries(BUILTIN)) add(k, v);
+      for (const v of new Set([...Object.values(learned), ...Object.values(BUILTIN)])) add(v, v);
+    }
+    return normIndex;
+  }
+
   function parseUserGlossary() {
     const map = {};
     for (const line of settings.glossary.split('\n')) {
       const m = line.match(/^\s*(.+?)\s*(?:=|→|->|\t)\s*(.+?)\s*$/);
-      if (m && !m[1].startsWith('#')) map[m[1]] = m[2];
+      if (!m || m[1].startsWith('#')) continue;
+      for (const alias of m[1].split(/\s*[|｜]\s*/)) if (alias) map[alias] = m[2];
+      map[m[2]] = m[2];
     }
     return map;
   }
+  // Only these built-in terms are swapped into running text: nouns that can't
+  // be part of a longer verb or adjective (まとめ would break まとめました).
+  const TEXT_SAFE = new Set(['腐向け', '夢小説', '名前変換', '女体化', '先天性女体化', '男体化', '現パロ', '学パロ',
+    '転生パロ', '死ネタ', '年齢操作', '幼児化', '記憶喪失', '捏造設定', '自己解釈', '両片思い', '両片想い', 'オメガバース',
+    '左右固定', '短編集', '加筆修正', '番外編', '書き下ろし', 'ハピエン', 'メリバ', 'バドエン', 'オリキャラ', '二次創作',
+    '双向暗恋', '一发完', '破镜重圆', '先婚后爱', '追妻火葬场']);
+  const PURE_HIRAGANA = /^[\u3040-\u309f]+$/;
   function combinedGlossary() {
-    return Object.assign({}, learned, parseUserGlossary()); // yours wins
+    const out = {};
+    for (const k of TEXT_SAFE) out[k] = BUILTIN[k];
+    for (const [k, v] of Object.entries(learned)) {
+      // learned tags are mostly names; skip plain words that could sit inside a sentence
+      if (PURE_HIRAGANA.test(k) || (BUILTIN[k] && !TEXT_SAFE.has(k))) continue;
+      out[k] = v;
+    }
+    return Object.assign(out, parseUserGlossary()); // yours always wins
+  }
+  // exact term lookup for tags and bracket labels
+  function lookupTerm(term, pixivEn) {
+    const t = term.trim();
+    const user = parseUserGlossary();
+    if (user[t]) return user[t];
+    const viaUser = getNormIndex().get(normKey(t));
+    if (viaUser && Object.values(user).includes(viaUser)) return viaUser;
+    return pixivEn || learned[t] || BUILTIN[t] || viaUser || null;
+  }
+
+  // The English name a tag stands for, or null if nothing knows it.
+  // ロビン(スターレイル) -> "Robin (Honkai: Star Rail)"
+  function canonicalTag(tag, pixivEn) {
+    const direct = lookupTerm(tag, pixivEn);
+    if (direct) return direct;
+    const m = tag.match(/^(.+?)\s*[（(]([^）)]+)[）)]$/);
+    if (m) {
+      const base = lookupTerm(m[1]);
+      if (base) return base + ' (' + (lookupTerm(m[2]) || m[2]) + ')';
+    }
+    return null;
+  }
+  const groupKey = (en) => normKey(en.replace(/\s*\([^)]*\)$/, ''));
+
+  // Titles: 【R18】【五悠】 style labels are looked up/translated one by one,
+  // then the rest of the title goes through the glossary and the translator.
+  const LABEL_RE = /【([^】]*)】|［([^］]*)］|\[([^\]]*)\]/g;
+  async function translateTitle(title) {
+    if (!title || !CJK.test(title)) return title;
+    const labels = [];
+    const rest = title.replace(LABEL_RE, (m, a, b, c) => { labels.push((a || b || c || '').trim()); return ' '; }).trim();
+    const outLabels = [];
+    for (const lab of labels) {
+      const parts = lab.split(/\s*[/／・,，、]\s*/).filter(Boolean);
+      const tr = [];
+      for (const part of parts) tr.push(lookupTerm(part) || (CJK.test(part) ? await translateText(part) : part));
+      outLabels.push('[' + tr.join(' / ') + ']');
+    }
+    const main = rest ? await translateText(rest) : '';
+    return (outLabels.join(' ') + ' ' + main).trim();
   }
   function getGlossaryList() {
     if (!glossaryList) {
@@ -95,7 +223,7 @@
         changed = true;
       }
     }
-    if (changed) glossaryList = null;
+    if (changed) { glossaryList = null; normIndex = null; }
   }
 
   // ---------------------------------------------------------------- translation
@@ -160,7 +288,7 @@
 
   async function translateText(text) {
     if (!text || !CJK.test(text) || settings.engine === 'off') return text;
-    const key = settings.engine + '|' + settings.glossaryVer + '|' + text;
+    const key = settings.engine + '|' + settings.glossaryVer + '.' + BUILTIN_VER + '|' + text;
     if (trCache[key]) return trCache[key].v;
 
     const pre = applyGlossary(text);
@@ -338,13 +466,17 @@
   .pnp-sub{opacity:.65;margin-left:6px}
   .pnp-tag-en{opacity:.75;font-size:.92em;margin-left:3px}
   .pnp-mt{font-style:italic}
+  .pnp-dup{opacity:.4}
+  .pnp-alias{opacity:.55;font-size:.9em;margin-left:4px}
+  .pnp-alias::before{content:'= '}
   .pnp-tags{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 10px}
   .pnp-btn{cursor:pointer;border:1px solid rgba(127,127,127,.4);background:transparent;color:inherit;border-radius:4px;
     padding:0 6px;font-size:11px;line-height:18px}
   .pnp-gear{margin-left:auto}
   .pnp-err{color:#e0413a}
   .pnp-title{font-weight:700;margin-bottom:2px}
-  .pnp-title a{color:inherit}
+  .pnp-title a{color:inherit;word-break:break-word}
+  .pnp-title-tr{font-weight:600;opacity:.9}
   .pnp-links{max-height:420px;overflow:auto}
   .pnp-subpanel{margin:6px 0 0;background:rgba(127,127,127,.09);border-left:3px solid #0096fa}
   .pnp-pop{position:fixed;z-index:2147483000;width:420px;max-width:90vw;box-shadow:0 6px 24px rgba(0,0,0,.35);border-radius:8px}
@@ -390,14 +522,20 @@
     meta.appendChild(gear);
     panel.appendChild(meta);
 
-    if (!root) {
-      const h = el('div', 'pnp-title');
+    // Title: always show the translation; show the full original when the
+    // card has none (popups, linked novels) or cuts it off.
+    const h = el('div', 'pnp-title');
+    const titleTr = el('div', 'pnp-title-tr');
+    const cardTitle = root ? findTitleEl(root, data.title) : null;
+    if (cardTitle) cardTitle.title = data.title; // hover the card title for the full text
+    if (!cardTitle || isTruncated(cardTitle)) {
       const a = el('a', null, data.title);
       a.href = '/novel/show.php?id=' + data.id;
       a.target = '_blank';
       h.appendChild(a);
-      panel.insertBefore(h, meta);
     }
+    h.appendChild(titleTr);
+    panel.insertBefore(h, meta);
 
     const desc = el('div', 'pnp-desc', data.desc || '(no description)');
     panel.appendChild(desc);
@@ -459,7 +597,7 @@
       shown.add(a);
       let span = a.querySelector('.pnp-tag-en');
       if (!span) { span = el('span', 'pnp-tag-en'); a.appendChild(span); }
-      tagSlots.push({ t, span });
+      tagSlots.push({ t, span, host: a, list: false });
     }
     if (!tagSlots.length && data.tags.length) {
       const row = el('div', 'pnp-tags');
@@ -468,29 +606,54 @@
         const span = el('span', 'pnp-tag-en');
         s.appendChild(span);
         row.appendChild(s);
-        tagSlots.push({ t, span });
+        tagSlots.push({ t, span, host: s, list: true });
       }
       panel.appendChild(row);
     }
+    // Tags naming the same character or game are merged: the first one shows
+    // the shared name, the rest are dimmed (on cards) or folded in (in lists).
+    void gloss;
     const needMT = [];
+    const heads = new Map();
     for (const slot of tagSlots) {
-      const en = gloss[slot.t.tag] || slot.t.en;
-      if (en) slot.span.textContent = en === slot.t.tag ? '' : en;
-      else if (CJK.test(slot.t.tag)) needMT.push(slot);
+      const en = canonicalTag(slot.t.tag, slot.t.en);
+      if (!en) {
+        if (CJK.test(slot.t.tag)) needMT.push(slot);
+        continue;
+      }
+      const key = groupKey(en);
+      const head = heads.get(key);
+      if (!head) {
+        heads.set(key, slot);
+        slot.span.textContent = en === slot.t.tag ? '' : en;
+        continue;
+      }
+      slot.span.textContent = '';
+      if (slot.list) {
+        let alias = head.host.querySelector('.pnp-alias');
+        if (!alias) { alias = el('span', 'pnp-alias'); head.host.appendChild(alias); }
+        alias.textContent += (alias.textContent ? ' · ' : '') + slot.t.tag;
+        slot.host.remove();
+      } else {
+        slot.host.classList.add('pnp-dup');
+        slot.host.title = 'Same as ' + (head.span.textContent || head.t.tag);
+      }
     }
 
     async function doTranslate() {
       trBtn.disabled = true;
       trBtn.textContent = 'Translating…';
       try {
+        if (CJK.test(data.title)) titleTr.textContent = '→ ' + await translateTitle(data.title);
         if (data.desc && CJK.test(data.desc)) {
           desc.textContent = await translateText(data.desc);
           orig.style.display = '';
         }
         if (tocSubs.length) {
           const titles = data.toc.items.map((i) => i.title);
-          const tr = await translateMany(titles);
-          tr.forEach((s, i) => { if (CJK.test(titles[i])) tocSubs[i].textContent = '→ ' + s; });
+          for (let i = 0; i < titles.length; i++) {
+            if (CJK.test(titles[i])) tocSubs[i].textContent = '→ ' + await translateTitle(titles[i]);
+          }
         }
         if (needMT.length) {
           const tr = await translateMany(needMT.map((s) => s.t.tag));
@@ -510,7 +673,7 @@
     }
     trBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); doTranslate(); });
 
-    const hasCJK = CJK.test(data.desc) || needMT.length || (data.toc && data.toc.items.some((i) => CJK.test(i.title)));
+    const hasCJK = CJK.test(data.title) || CJK.test(data.desc) || needMT.length || (data.toc && data.toc.items.some((i) => CJK.test(i.title)));
     if (!hasCJK || settings.engine === 'off') trBtn.remove();
     else if (settings.autoTranslate) doTranslate();
   }
@@ -522,6 +685,25 @@
       loadInto(en.target, en.target.dataset.pnpLazy, null);
     }
   }, { rootMargin: '200px' });
+
+  function findTitleEl(root, title) {
+    const head = title.slice(0, 6);
+    let best = null;
+    for (const e of root.querySelectorAll('a[href*="novel/show.php?id="], h1, h2, h3, h4')) {
+      if (e.closest('.pnp-panel')) continue;
+      const txt = e.textContent.trim();
+      if (txt && head && txt.startsWith(head)) { best = e; break; }
+    }
+    return best;
+  }
+  function isTruncated(e) {
+    for (const n of [e, ...e.querySelectorAll('*')]) {
+      if (n.closest('.pnp-panel')) continue;
+      if (n.scrollWidth > n.clientWidth + 1 || n.scrollHeight > n.clientHeight + 1) return true;
+      if (/…$|\.\.\.$/.test(n.textContent.trim()) && n.children.length === 0) return true;
+    }
+    return false;
+  }
 
   function loadInto(panel, id, root) {
     panel.textContent = 'Loading…';
@@ -624,6 +806,7 @@
   // ---------------------------------------------------------------- settings dialog
   function rerenderAll() {
     glossaryList = null;
+    normIndex = null;
     document.querySelectorAll('.pnp-panel').forEach((p) => p.remove());
     document.querySelectorAll('.pnp-tag-en').forEach((s) => s.remove());
     document.querySelectorAll('[data-pnp-id]').forEach((r) => { delete r.dataset.pnpId; });
@@ -661,9 +844,10 @@
     autoLabel.appendChild(document.createTextNode(' Translate automatically (otherwise click Translate on each card)'));
     m.appendChild(autoLabel);
 
-    m.appendChild(el('div', null, 'Your names and terms, one per line (these win over everything else):'));
+    m.appendChild(el('div', null, 'Your names and terms, one per line (these win over everything else). ' +
+      'Put several tags for the same character on one line with | between them, and they will be merged on cards:'));
     const ta = el('textarea');
-    ta.placeholder = '# example\n夏油傑 = Geto Suguru\n夢主 = reader-insert heroine\n腐向け = BL';
+    ta.placeholder = '# examples\n夏油傑 = Geto Suguru\nイーシェン | 仪玄 | 儀玄 = Yixuan';
     ta.value = settings.glossary;
     m.appendChild(ta);
     m.appendChild(el('div', 'pnp-note',
