@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.15.0
+// @version      1.16.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -810,7 +810,7 @@
 
   async function getNovel(id) {
     const hit = novelCache[id];
-    if (hit && hit.v === 2 && Date.now() - hit.t < TTL) return hit;
+    if (hit && hit.v === 3 && Date.now() - hit.t < TTL) return hit;
     return enqueue(async () => {
       const r = await fetch('/ajax/novel/' + id, { credentials: 'include' });
       const j = await r.json();
@@ -829,7 +829,7 @@
       const links = extractLinks(content + '\n' + htmlToText(b.description) + '\n' + (b.description || ''), String(id));
       const data = {
         t: Date.now(),
-        v: 2,
+        v: 3,
         author: b.userName || '', userId: b.userId || '',
         r18: Number(b.xRestrict) || 0,
         cover: b.coverUrl || '',
@@ -841,6 +841,8 @@
         chars: b.characterCount || b.textCount || countChars(content),
         pages: content ? content.split('[newpage]').length : 0,
         series: (b.seriesNavData && b.seriesNavData.title) || null,
+        seriesId: (b.seriesNavData && b.seriesNavData.seriesId) ? String(b.seriesNavData.seriesId) : null,
+        seriesOrder: (b.seriesNavData && Number(b.seriesNavData.order)) || null,
         isComp: isCompHint || links.length >= 3,
         toc,
         links,
@@ -880,6 +882,7 @@
   .pnp-title-tr{font-weight:700;color:var(--pnp-text)}
   .pnp-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:var(--pnp-sub);font-size:12px}
   .pnp-badge{background:var(--pnp-accent);color:#fff;border-radius:999px;padding:0 8px;font-weight:700;font-size:11px;line-height:18px}
+  a.pnp-badge{text-decoration:none}
   .pnp-badge.pnp-series{background:var(--pnp-surface2);color:var(--pnp-text)}
   .pnp-desc{white-space:pre-wrap;max-height:12em;overflow:auto;margin-top:6px;color:var(--pnp-text)}
   .pnp-panel details{margin-top:6px}
@@ -1036,7 +1039,15 @@
     if (data.links && data.links.length >= 3) meta.appendChild(el('span', 'pnp-badge', 'List of ' + data.links.length + ' novels'));
     else if (data.isComp) meta.appendChild(el('span', 'pnp-badge', 'Compilation'));
     if (data.isSeries) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Series · ' + data.count + ' episode' + (data.count === 1 ? '' : 's')));
-    else if (data.series) meta.appendChild(el('span', 'pnp-badge pnp-series', 'Part of a series'));
+    else if (data.series) {
+      const onThisSeries = data.seriesId && data.seriesId === currentSeries();
+      if (!onThisSeries) {
+        const sb = el(data.seriesId ? 'a' : 'span', 'pnp-badge pnp-series', (data.seriesOrder ? '#' + data.seriesOrder + ' in series' : 'Part of a series'));
+        sb.title = data.series;
+        if (data.seriesId) sb.href = '/novel/series/' + data.seriesId;
+        meta.appendChild(sb);
+      }
+    }
     if (data.r18) meta.insertBefore(el('span', 'pnp-r18', data.r18 === 2 ? 'R-18G' : 'R-18'), meta.firstChild);
     if (!root && data.author) {
       const au = el('a', 'pnp-author', data.author);
@@ -1109,7 +1120,7 @@
     const cardTitle = root ? findTitleEl(root, data.title) : null;
     if (cardTitle) cardTitle.title = data.title; // hover the card title for the full text
     if (!cardTitle || isTruncated(cardTitle)) {
-      const a = el('a', null, data.title);
+      const a = el('a', null, (data.seriesOrder && data.seriesId === currentSeries() ? '#' + data.seriesOrder + ' ' : '') + data.title);
       a.href = data.url || '/novel/show.php?id=' + data.id;
       a.target = '_blank';
       h.appendChild(a);
@@ -1300,7 +1311,13 @@
     panel.textContent = 'Loading…';
     const key = String(id);
     (key.startsWith('s') ? getSeries(key.slice(1)) : getNovel(key)).then(
-      (data) => { renderPanel(panel, Object.assign({ id }, data), root); if (root) growCard(root); if (panel.__onData) panel.__onData(data); },
+      (data) => {
+        const d = Object.assign({ id }, data);
+        if (!d.seriesOrder && panel.dataset && panel.dataset.num) { d.seriesOrder = Number(panel.dataset.num); d.seriesId = d.seriesId || currentSeries(); }
+        renderPanel(panel, d, root);
+        if (root) growCard(root);
+        if (panel.__onData) panel.__onData(data);
+      },
       (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + errText(e))); }
     );
   }
@@ -1551,6 +1568,8 @@
       link.appendChild(cover);
       const panel = el('div', 'pnp-panel');
       panel.textContent = it.title || 'Loading…';
+      const numM = (it.title || '').match(/^#(\d+)\s/);
+      if (numM) panel.dataset.num = numM[1];
       panel.dataset.pnpLazy = it.id;
       panel.__onData = (data) => { if (data.cover && !cover.src) cover.src = data.cover; else if (data.cover) cover.src = data.cover; };
       card.append(link, panel);
@@ -1598,7 +1617,7 @@
       const en = canonicalTag(tag) || (shown && shown.en);
       if (en) {
         // label only when Pixiv shows nothing, or when your group renames it
-        if (en !== tag && (!shown || groupKey(en) !== groupKey(shown.en))) span.textContent = en;
+        if (en !== tag && !shown) span.textContent = en; // Pixiv's own name, when shown, is the only label
         const box = (a.parentElement && a.parentElement.parentElement) || a.parentElement;
         const key = groupKey(en);
         if (!byBox.has(box)) byBox.set(box, new Map());
