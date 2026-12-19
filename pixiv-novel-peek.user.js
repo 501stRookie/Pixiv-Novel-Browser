@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.16.0
+// @version      1.17.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -980,6 +980,9 @@
   .pnp-batch{margin:14px 0 0;padding-top:10px;border-top:1px solid var(--pnp-line)}
   .pnp-modal .pnp-batch-ta{height:96px}
   .pnp-batch .pnp-primary{margin-top:8px}
+  .pnp-presets{margin:6px 0 2px}
+  .pnp-presets select{flex:1}
+  .pnp-modal .pnp-presets .pnp-btn{line-height:32px;padding:0 14px}
 
   /* suggestions */
   .pnp-sugwrap{position:relative;flex:1}
@@ -2016,7 +2019,61 @@
     binp.placeholder = 'Add a line: type and pick a suggestion';
     const bprev = el('div', 'pnp-note pnp-batch-prev');
     const bgo = el('button', 'pnp-btn pnp-primary', 'Run batch');
-    batch.append(bta, binp, bprev, bgo);
+
+    // presets: named lists of lines (optionally with the main query)
+    let presets = GM_getValue('batchPresets', []);
+    const prow = el('div', 'pnp-addmenu-row pnp-presets');
+    const psel = el('select');
+    const pSave = el('button', 'pnp-btn', 'Save as preset…');
+    const pDel = el('button', 'pnp-btn', 'Delete');
+    const pQL = el('label', 'pnp-note');
+    const pQ = el('input');
+    pQ.type = 'checkbox';
+    pQL.append(pQ, document.createTextNode(' include the main query'));
+    const paintPresets = (selected) => {
+      psel.textContent = '';
+      const o0 = el('option', null, presets.length ? 'Load a preset…' : 'No presets yet');
+      o0.value = '';
+      psel.appendChild(o0);
+      for (const pr of presets) {
+        const o = el('option', null, pr.name + ' (' + pr.lines.split('\n').filter((l) => l.trim()).length + (pr.query ? ', with query' : '') + ')');
+        o.value = pr.name;
+        psel.appendChild(o);
+      }
+      psel.value = selected || '';
+      pDel.disabled = !psel.value;
+    };
+    paintPresets();
+    psel.addEventListener('change', () => {
+      pDel.disabled = !psel.value;
+      const pr = presets.find((x) => x.name === psel.value);
+      if (!pr) return;
+      bta.value = pr.lines;
+      if (pr.query) q.value = pr.query;
+      paintBatch();
+    });
+    pSave.addEventListener('click', () => {
+      if (!bta.value.trim()) { bprev.textContent = 'Add some lines first.'; return; }
+      const name = (prompt('Name for this preset:', psel.value || '') || '').trim();
+      if (!name) return;
+      const entry = { name, lines: bta.value.trim(), query: pQ.checked ? normQ(q.value) : '' };
+      const i = presets.findIndex((x) => x.name === name);
+      if (i >= 0) {
+        if (!confirm('Replace the preset "' + name + '"?')) return;
+        presets[i] = entry;
+      } else presets.push(entry);
+      GM_setValue('batchPresets', presets);
+      paintPresets(name);
+    });
+    pDel.addEventListener('click', () => {
+      if (!psel.value || !confirm('Delete the preset "' + psel.value + '"?')) return;
+      presets = presets.filter((x) => x.name !== psel.value);
+      GM_setValue('batchPresets', presets);
+      paintPresets();
+    });
+    prow.append(psel, pSave, pDel);
+    batch.append(prow, pQL, bta, binp, bprev, bgo);
+    if (presets.length || bta.value.trim()) batch.open = true;
     m.appendChild(batch);
     attachSuggest(binp, (tag, it) => {
       bta.value = bta.value.replace(/\s*$/, '') + (bta.value.trim() ? '\n' : '') + (it.group ? it.group.name : tag);

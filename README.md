@@ -16,7 +16,7 @@ A free userscript that makes Pixiv novel listings easier to browse. No paid APIs
 - **Learns aliases as you browse.** Pixiv's own data includes tag translations, often linking a Japanese tag to its Chinese spellings. The script picks these up from every page you visit, so new characters link up without you listing them.
 - **Saved groups.** A group is one character, game or theme with every tag that means it. Edit them under **Search → Edit groups…**. Their tags are merged across Pixiv.
 - **Search composer** (button on the right edge, below the middle; drag it anywhere, and "Reset Search button position" in the userscript menu puts it back). Click groups to insert them as `(tag OR tag …)` blocks, or − to exclude; type in English or romaji and pick from Pixiv's own tag suggestions; check or edit the finished query, then search novels, artworks or both.
-- **Batch search.** One main query plus a list (e.g. Robin, swimsuit, ZZZ), each run as its own search. A bar at the bottom steps through them or opens them all as tabs.
+- **Batch search.** One main query plus a list (e.g. Robin, swimsuit, ZZZ), each run as its own search. A bar at the bottom steps through them or opens them all as tabs. **Presets** save a list under a name (optionally with the main query) so you can reuse it with any character.
 - **"+" on search pages.** Every tag on a search results page, related tags included, gets a small **+**: add it to one of your search's OR groups, add it as a new required term, or exclude it. **Save to group** adds it to one of your saved groups.
 - **Your glossary.** `a | b | c = Name` merges tags Pixiv hasn't linked.
 
