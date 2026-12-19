@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.18.0
+// @version      1.19.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -1954,7 +1954,21 @@
     return v;
   }
   const normQ = (q) => q.replace(/\s+/g, ' ').trim();
-  const searchUrl = (query, where) => '/tags/' + encodeURIComponent(query) + (where ? '/' + where : '');
+  const searchUrl = (query, where, params) => '/tags/' + encodeURIComponent(query) + (where ? '/' + where : '') +
+    (params ? '?' + params : '');
+  // Sort order and filters: taken from the search page you're on, else the last one used.
+  function searchParams(order) {
+    const onSearch = /^\/tags\//.test(location.pathname);
+    const sp = new URLSearchParams(onSearch ? location.search : GM_getValue('searchParams', ''));
+    sp.delete('p'); // always start at page 1
+    if (order) sp.set('order', order);
+    return sp.toString();
+  }
+  if (/^\/tags\//.test(location.pathname)) {
+    const sp = new URLSearchParams(location.search);
+    sp.delete('p');
+    GM_setValue('searchParams', sp.toString());
+  }
 
   function openSearch() {
     if (document.querySelector('.pnp-modal-bg')) return;
@@ -2101,9 +2115,17 @@
       if (want === v) o.selected = true;
       where.appendChild(o);
     }
+    const sort = el('select');
+    const curOrder = new URLSearchParams(/^\/tags\//.test(location.pathname) ? location.search : GM_getValue('searchParams', '')).get('order');
+    for (const [v, t] of [['date_d', 'Newest first'], ['date', 'Oldest first'], ['popular_d', 'Popular (Premium)']]) {
+      const o = el('option', null, t);
+      o.value = v;
+      if ((curOrder || 'date_d') === v) o.selected = true;
+      sort.appendChild(o);
+    }
     const cancel = el('button', 'pnp-btn', 'Cancel');
     const go = el('button', 'pnp-btn pnp-primary', 'Search');
-    row.append(clearB, where, cancel, go);
+    row.append(clearB, where, sort, cancel, go);
     m.appendChild(row);
 
     const close = () => bg.remove();
@@ -2115,9 +2137,12 @@
       if (!bq.length) return;
       GM_setValue('batchLines', bta.value);
       GM_setValue('lastQuery', normQ(q.value));
-      GM_setValue('batch', { items: bq, where: where.value });
-      // every search in its own tab: the first in front, the rest behind it
-      bq.forEach((it, i) => GM_openInTab(location.origin + searchUrl(it.query, where.value), { active: i === 0, insert: true }));
+      const params = searchParams(sort.value);
+      GM_setValue('batch', { items: bq, where: where.value, params });
+      // every search in its own tab, in list order right after this one, the first in front.
+      // Each new tab is inserted next to this tab, so open them last-to-first.
+      [...bq].reverse().forEach((it) => GM_openInTab(location.origin + searchUrl(it.query, where.value, params),
+        { active: it === bq[0], insert: true }));
       close();
     });
     go.addEventListener('click', () => {
@@ -2125,7 +2150,7 @@
       if (!query) return;
       GM_setValue('lastQuery', query);
       GM_setValue('searchWhere', where.value);
-      location.href = '/tags/' + encodeURIComponent(query) + (where.value ? '/' + where.value : '');
+      location.href = searchUrl(query, where.value, searchParams(sort.value));
     });
     document.body.appendChild(bg);
     q.focus();
@@ -2324,19 +2349,19 @@
     const bar = el('div', 'pnp-batchbar');
     const prev = el('a', 'pnp-btn', '‹');
     const next = el('a', 'pnp-btn', '›');
-    if (idx > 0) prev.href = searchUrl(b.items[idx - 1].query, b.where); else prev.classList.add('pnp-off');
-    if (idx < b.items.length - 1) next.href = searchUrl(b.items[idx + 1].query, b.where); else next.classList.add('pnp-off');
+    if (idx > 0) prev.href = searchUrl(b.items[idx - 1].query, b.where, b.params); else prev.classList.add('pnp-off');
+    if (idx < b.items.length - 1) next.href = searchUrl(b.items[idx + 1].query, b.where, b.params); else next.classList.add('pnp-off');
     bar.appendChild(prev);
     b.items.forEach((it, i) => {
       const a = el('a', 'pnp-bitem' + (i === idx ? ' pnp-bcur' : ''), it.label);
-      a.href = searchUrl(it.query, b.where);
+      a.href = searchUrl(it.query, b.where, b.params);
       a.title = it.query;
       bar.appendChild(a);
     });
     bar.appendChild(next);
     const tabs = el('button', 'pnp-btn', 'Open all as tabs');
-    tabs.addEventListener('click', () => b.items.forEach((it, i) => {
-      if (i !== idx) GM_openInTab(location.origin + searchUrl(it.query, b.where), { active: false });
+    tabs.addEventListener('click', () => [...b.items].reverse().forEach((it) => {
+      if (it !== b.items[idx]) GM_openInTab(location.origin + searchUrl(it.query, b.where, b.params), { active: false, insert: true });
     }));
     const end = el('button', 'pnp-btn', '×');
     end.title = 'End batch';
