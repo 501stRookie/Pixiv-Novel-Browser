@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.17.0
+// @version      1.18.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -1945,12 +1945,13 @@
   }
 
   // A line of the batch list, or a typed name: saved group > known aliases
+  // A typed term or batch line is used exactly as written. Only a saved
+  // group's exact name expands, into that group's tags.
   function expandTerm(line) {
     const v = line.trim();
     const g = groups.find((x) => x.name.toLowerCase() === v.toLowerCase());
     if (g) return groupBlock(g, false);
-    if (/[()]|\sOR\s/.test(v)) return v; // already a query
-    return buildQuery(v);
+    return v;
   }
   const normQ = (q) => q.replace(/\s+/g, ' ').trim();
   const searchUrl = (query, where) => '/tags/' + encodeURIComponent(query) + (where ? '/' + where : '');
@@ -1989,7 +1990,7 @@
     const nameRow = el('div', 'pnp-addmenu-row');
     const inp = el('input', 'pnp-search-in');
     inp.type = 'text';
-    inp.placeholder = 'Type a name in English, romaji or anything; pick a suggestion or press Add';
+    inp.placeholder = 'Type a tag in English, romaji or anything; pick a suggestion or press Add (added as written)';
     const addName = el('button', 'pnp-btn', 'Add');
     nameRow.append(inp, addName);
     m.appendChild(nameRow);
@@ -2000,7 +2001,7 @@
       inp.value = '';
     };
     // picking a suggestion adds that tag together with every alias already known for it
-    attachSuggest(inp, (tag, it) => { insertAtCursor(q, it.group ? groupBlock(it.group, false) : expandTerm(tag)); inp.value = ''; });
+    attachSuggest(inp, (tag, it) => { insertAtCursor(q, it.group ? groupBlock(it.group, false) : tag); inp.value = ''; });
     addName.addEventListener('click', doAddName);
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doAddName(); } });
 
@@ -2013,7 +2014,7 @@
     const batch = el('details', 'pnp-batch');
     batch.appendChild(el('summary', null, 'Batch: the query above + each of these, as separate searches'));
     const bta = el('textarea', 'pnp-batch-ta');
-    bta.placeholder = 'One per line: a saved group name, a tag, or a name\ne.g.\nRobin\n水着\nZZZ';
+    bta.placeholder = 'One tag per line, used exactly as written.\nA saved group\'s name adds all of its tags.\ne.g.\n水着\n制服\nZenless Zone Zero';
     bta.value = GM_getValue('batchLines', '');
     const binp = el('input', 'pnp-search-in');
     binp.placeholder = 'Add a line: type and pick a suggestion';
@@ -2115,7 +2116,9 @@
       GM_setValue('batchLines', bta.value);
       GM_setValue('lastQuery', normQ(q.value));
       GM_setValue('batch', { items: bq, where: where.value });
-      location.href = searchUrl(bq[0].query, where.value);
+      // every search in its own tab: the first in front, the rest behind it
+      bq.forEach((it, i) => GM_openInTab(location.origin + searchUrl(it.query, where.value), { active: i === 0, insert: true }));
+      close();
     });
     go.addEventListener('click', () => {
       const query = q.value.replace(/\s+/g, ' ').trim();
