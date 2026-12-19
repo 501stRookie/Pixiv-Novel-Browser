@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.19.0
+// @version      1.20.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -1954,6 +1954,14 @@
     return v;
   }
   const normQ = (q) => q.replace(/\s+/g, ' ').trim();
+  // Open tabs in a fixed order: one at a time, each added to the end of the tab bar.
+  // (Opened all at once, they can finish in any order.)
+  async function openTabsInOrder(urls) {
+    for (const u of urls) {
+      GM_openInTab(location.origin + u, { active: false, insert: false });
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
   const searchUrl = (query, where, params) => '/tags/' + encodeURIComponent(query) + (where ? '/' + where : '') +
     (params ? '?' + params : '');
   // Sort order and filters: taken from the search page you're on, else the last one used.
@@ -2139,10 +2147,8 @@
       GM_setValue('lastQuery', normQ(q.value));
       const params = searchParams(sort.value);
       GM_setValue('batch', { items: bq, where: where.value, params });
-      // every search in its own tab, in list order right after this one, the first in front.
-      // Each new tab is inserted next to this tab, so open them last-to-first.
-      [...bq].reverse().forEach((it) => GM_openInTab(location.origin + searchUrl(it.query, where.value, params),
-        { active: it === bq[0], insert: true }));
+      // every search in its own tab, in list order
+      openTabsInOrder(bq.map((it) => searchUrl(it.query, where.value, params)));
       close();
     });
     go.addEventListener('click', () => {
@@ -2360,9 +2366,8 @@
     });
     bar.appendChild(next);
     const tabs = el('button', 'pnp-btn', 'Open all as tabs');
-    tabs.addEventListener('click', () => [...b.items].reverse().forEach((it) => {
-      if (it !== b.items[idx]) GM_openInTab(location.origin + searchUrl(it.query, b.where, b.params), { active: false, insert: true });
-    }));
+    tabs.addEventListener('click', () => openTabsInOrder(b.items.filter((it, i) => i !== idx)
+      .map((it) => searchUrl(it.query, b.where, b.params))));
     const end = el('button', 'pnp-btn', '×');
     end.title = 'End batch';
     end.addEventListener('click', () => { GM_setValue('batch', null); bar.remove(); });
