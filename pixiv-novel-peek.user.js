@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.22.0
+// @version      1.23.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -963,6 +963,10 @@
   .pnp-note{color:var(--pnp-sub);font-size:12px}
   .pnp-search-in{width:100%;font-size:14px;margin:8px 0 4px}
   .pnp-modal .pnp-search-q{height:96px;margin-top:4px}
+  .pnp-qhead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px}
+  .pnp-modal .pnp-qhead .pnp-btn{line-height:26px;padding:0 14px;font-size:12px}
+  .pnp-moderow{display:flex;gap:6px;align-items:center;margin:0 0 6px;flex-wrap:wrap}
+  .pnp-modal .pnp-moderow .pnp-mode{line-height:26px;padding:0 14px;font-size:12px}
   .pnp-chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;align-items:center}
   .pnp-chip{display:inline-flex;background:var(--pnp-surface);border-radius:999px;overflow:hidden}
   .pnp-chip button{border:none;background:transparent;color:var(--pnp-tag);cursor:pointer;font-size:13px;font-weight:700;
@@ -1995,10 +1999,57 @@
     bg.appendChild(m);
     m.appendChild(el('h3', null, 'Search'));
 
-    m.appendChild(el('div', 'pnp-note', 'Click a group to add it to the query (every tag in it, joined with OR). Click − to exclude it instead.'));
+    m.appendChild(el('div', 'pnp-note', 'Click a group to add all its tags (joined with OR). Click − to exclude it instead.'));
+    // how added things join the query
+    let addMode = 'and';
+    const modeRow = el('div', 'pnp-moderow');
+    modeRow.appendChild(el('span', 'pnp-note', 'Add as:'));
+    const modeHint = el('span', 'pnp-note');
+    const HINTS = {
+      and: 'must also have it',
+      or: 'either it or the last term/group in the query, e.g. (A OR B)',
+      not: 'exclude it',
+    };
+    const modeBtns = {};
+    for (const [k, label] of [['and', 'AND'], ['or', 'OR'], ['not', 'NOT']]) {
+      const bt = el('button', 'pnp-btn pnp-mode', label);
+      bt.addEventListener('click', () => { addMode = k; paintMode(); });
+      modeBtns[k] = bt;
+      modeRow.appendChild(bt);
+    }
+    modeRow.appendChild(modeHint);
+    const paintMode = () => {
+      for (const k in modeBtns) modeBtns[k].classList.toggle('pnp-primary', k === addMode);
+      modeHint.textContent = HINTS[addMode];
+    };
+    m.appendChild(modeRow);
     const chips = el('div', 'pnp-chips');
     m.appendChild(chips);
     const q = el('textarea', 'pnp-search-q');
+    paintMode();
+    // Add tags to the query the way the AND / OR / NOT switch says.
+    const addToQuery = (tags, mode) => {
+      tags = [...new Set(tags.map((t) => t.replace(/\s+/g, '')).filter(Boolean))];
+      if (!tags.length) return;
+      mode = mode || addMode;
+      if (mode === 'not') { insertAtCursor(q, tags.map((t) => '-' + t).join(' ')); return; }
+      if (mode === 'or') {
+        const fams = parseQuery(q.value);
+        let i = fams.length - 1;
+        while (i >= 0 && fams[i].neg) i--;
+        if (i >= 0) {
+          for (const t of tags) if (!fams[i].terms.includes(t)) fams[i].terms.push(t);
+          q.value = serializeQuery(fams);
+          q.focus();
+          return;
+        }
+      }
+      insertAtCursor(q, tags.length > 1 ? '(' + tags.join(' OR ') + ')' : tags[0]);
+    };
+    const termTags = (v) => {
+      const g = groups.find((x) => x.name.toLowerCase() === v.trim().toLowerCase());
+      return g ? g.tags : [v.trim()];
+    };
 
     const renderChips = () => {
       chips.textContent = '';
@@ -2006,7 +2057,7 @@
         const c = el('span', 'pnp-chip');
         const add = el('button', 'pnp-chip-add', g.name);
         add.title = g.tags.join(' · ');
-        add.addEventListener('click', () => insertAtCursor(q, groupBlock(g, false)));
+        add.addEventListener('click', () => addToQuery(g.tags));
         const neg = el('button', 'pnp-chip-neg', '−');
         neg.title = 'Exclude ' + g.name;
         neg.addEventListener('click', () => insertAtCursor(q, groupBlock(g, true)));
@@ -2047,15 +2098,33 @@
     const doAddName = () => {
       const v = inp.value.trim();
       if (!v) return;
-      insertAtCursor(q, expandTerm(v));
+      addToQuery(termTags(v));
       inp.value = '';
     };
     // picking a suggestion adds that tag together with every alias already known for it
-    attachSuggest(inp, (tag, it) => { insertAtCursor(q, it.group ? groupBlock(it.group, false) : tag); inp.value = ''; });
+    attachSuggest(inp, (tag, it) => { addToQuery(it.group ? it.group.tags : [tag]); inp.value = ''; });
     addName.addEventListener('click', doAddName);
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doAddName(); } });
 
-    m.appendChild(el('div', null, 'Query that will be sent to Pixiv (edit freely; a space means AND):'));
+    const qHead = el('div', 'pnp-qhead');
+    qHead.appendChild(el('span', null, 'Query that will be sent to Pixiv (edit freely; a space means AND):'));
+    // select tags in the query and turn them into one OR bracket
+    const orSel = el('button', 'pnp-btn', 'OR');
+    orSel.title = 'Select tags in the query, then click: "A B C" becomes "(A OR B OR C)". With nothing selected, inserts OR.';
+    orSel.addEventListener('mousedown', (e) => e.preventDefault()); // keep the selection
+    orSel.addEventListener('click', () => {
+      const a0 = q.selectionStart;
+      const b0 = q.selectionEnd;
+      if (a0 == null || a0 === b0) { insertAtCursor(q, 'OR'); return; }
+      const tags = parseTagList(q.value.slice(a0, b0)).filter((t) => !t.startsWith('-'));
+      if (!tags.length) return;
+      const rep = tags.length > 1 ? '(' + tags.join(' OR ') + ')' : tags[0];
+      q.value = q.value.slice(0, a0) + rep + q.value.slice(b0);
+      q.focus();
+      q.setSelectionRange(a0, a0 + rep.length);
+    });
+    qHead.appendChild(orSel);
+    m.appendChild(qHead);
     const cur = currentSearch();
     q.value = cur ? cur.query : GM_getValue('lastQuery', '');
     m.appendChild(q);
