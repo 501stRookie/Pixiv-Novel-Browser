@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.20.0
+// @version      1.22.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -1018,6 +1018,14 @@
   `;
   document.head.appendChild(style);
 
+  // A dialog closes from its backdrop only when the press started there too,
+  // so selecting text and letting go outside the dialog doesn't close it.
+  function closeOnBackdrop(bg, close) {
+    let downOnBg = false;
+    bg.addEventListener('mousedown', (e) => { downOnBg = e.target === bg; });
+    bg.addEventListener('click', (e) => { if (e.target === bg && downOnBg) close(); downOnBg = false; });
+  }
+
   // ---------------------------------------------------------------- rendering
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
@@ -1801,7 +1809,7 @@
     m.appendChild(row);
 
     const close = () => bg.remove();
-    bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
+    closeOnBackdrop(bg, close);
     cancel.addEventListener('click', close);
     clear.addEventListener('click', () => {
       novelCache = {}; trCache = {};
@@ -1965,10 +1973,12 @@
   const searchUrl = (query, where, params) => '/tags/' + encodeURIComponent(query) + (where ? '/' + where : '') +
     (params ? '?' + params : '');
   // Sort order and filters: taken from the search page you're on, else the last one used.
+  // Settings for a new search: the current search page's own settings (they came
+  // from Pixiv), page 1, and a sort order only if you picked one.
   function searchParams(order) {
     const onSearch = /^\/tags\//.test(location.pathname);
-    const sp = new URLSearchParams(onSearch ? location.search : GM_getValue('searchParams', ''));
-    sp.delete('p'); // always start at page 1
+    const sp = new URLSearchParams(onSearch ? location.search : '');
+    sp.delete('p');
     if (order) sp.set('order', order);
     return sp.toString();
   }
@@ -2003,6 +2013,24 @@
         c.append(add, neg);
         chips.appendChild(c);
       }
+      const fromQ = el('button', 'pnp-btn', 'Save query as group…');
+      fromQ.title = 'Make a group from the tags in the query box (excluded -tags are left out)';
+      fromQ.addEventListener('click', () => {
+        const tagsInQ = parseQuery(q.value).filter((f) => !f.neg).flatMap((f) => f.terms);
+        const uniq = [...new Set(tagsInQ)];
+        if (!uniq.length) { q.focus(); return; }
+        const guess = canonicalTag(uniq[0]) || uniq.find((t) => !CJK.test(t)) || uniq[0];
+        const name = (prompt('Name for the new group (' + uniq.length + ' tag' + (uniq.length === 1 ? '' : 's') + '):', guess) || '').trim();
+        if (!name) return;
+        const existing = groups.find((g) => g.name.toLowerCase() === name.toLowerCase());
+        if (existing) {
+          if (!confirm('Add these tags to the existing group "' + existing.name + '"?')) return;
+          for (const t of uniq) if (!existing.tags.includes(t)) existing.tags.push(t);
+        } else groups.push({ name, tags: uniq });
+        saveGroups();
+        renderChips();
+      });
+      chips.appendChild(fromQ);
       const manage = el('button', 'pnp-btn', 'Edit groups…');
       manage.addEventListener('click', () => openGroups(renderChips));
       chips.appendChild(manage);
@@ -2124,11 +2152,10 @@
       where.appendChild(o);
     }
     const sort = el('select');
-    const curOrder = new URLSearchParams(/^\/tags\//.test(location.pathname) ? location.search : GM_getValue('searchParams', '')).get('order');
-    for (const [v, t] of [['date_d', 'Newest first'], ['date', 'Oldest first'], ['popular_d', 'Popular (Premium)']]) {
+    for (const [v, t] of [['', "Pixiv's default sort"], ['date', 'Oldest first'], ['popular_d', 'Popular (Premium)']]) {
       const o = el('option', null, t);
       o.value = v;
-      if ((curOrder || 'date_d') === v) o.selected = true;
+      if (v === '') o.selected = true;
       sort.appendChild(o);
     }
     const cancel = el('button', 'pnp-btn', 'Cancel');
@@ -2137,7 +2164,7 @@
     m.appendChild(row);
 
     const close = () => bg.remove();
-    bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
+    closeOnBackdrop(bg, close);
     cancel.addEventListener('click', close);
     clearB.addEventListener('click', () => { q.value = ''; q.focus(); });
     bgo.addEventListener('click', () => {
@@ -2163,12 +2190,28 @@
   }
 
   // Groups manager: one row per group, tags separated by |
+  // "A OR B OR C", "A | B", "A, B" or "A B": Pixiv tags have no spaces, so any of these separate tags.
+  function parseTagList(str) {
+    const out = [];
+    const count = (x, re) => (x.match(re) || []).length;
+    for (const t of String(str).split(/\s+OR\s+|[|｜,，、]|\s+/)) {
+      let v = t.trim();
+      // strip query brackets around a group "(A OR B)", but keep brackets that belong
+      // to a tag, like ロビン(スターレイル)
+      while (/^[(（]/.test(v) && count(v, /[(（]/g) > count(v, /[)）]/g)) v = v.slice(1);
+      while (/[)）]$/.test(v) && count(v, /[)）]/g) > count(v, /[(（]/g)) v = v.slice(0, -1);
+      v = v.trim();
+      if (v && v !== 'OR' && !out.includes(v)) out.push(v);
+    }
+    return out;
+  }
+
   function openGroups(onDone) {
     const bg = el('div', 'pnp-modal-bg pnp-modal-top');
     const m = el('div', 'pnp-modal');
     bg.appendChild(m);
     m.appendChild(el('h3', null, 'Saved groups'));
-    m.appendChild(el('div', 'pnp-note', 'Each group is one character, game or theme, with every tag that means it, separated by |. ' +
+    m.appendChild(el('div', 'pnp-note', 'Each group is one character, game or theme, with every tag that means it: write them as A OR B OR C (spaces, commas or | work too). ' +
       'Groups are used for search, and their tags are merged under the group name across Pixiv.'));
     const list = el('div', 'pnp-glist');
     m.appendChild(list);
@@ -2179,20 +2222,20 @@
       name.value = g.name;
       name.placeholder = 'Name';
       const tags = el('input', 'pnp-gtags');
-      tags.value = g.tags.join(' | ');
-      tags.placeholder = 'tag | tag | tag';
+      tags.value = g.tags.join(' OR ');
+      tags.placeholder = 'tag OR tag OR tag';
       const add = el('input', 'pnp-gadd');
       add.placeholder = '+ tag (suggestions)';
       const del = el('button', 'pnp-btn', 'Delete');
       del.addEventListener('click', () => { r.remove(); rows.splice(rows.indexOf(r), 1); });
       r.append(name, tags, add, del);
       attachSuggest(add, (tag) => {
-        const cur = tags.value.split(/\s*[|｜]\s*/).filter(Boolean);
+        const cur = parseTagList(tags.value);
         if (!cur.includes(tag)) cur.push(tag);
-        tags.value = cur.join(' | ');
+        tags.value = cur.join(' OR ');
         add.value = '';
       });
-      r._get = () => ({ name: name.value.trim(), tags: tags.value.split(/\s*[|｜]\s*/).map((x) => x.trim()).filter(Boolean) });
+      r._get = () => ({ name: name.value.trim(), tags: parseTagList(tags.value) });
       rows.push(r);
       list.appendChild(r);
       return name;
@@ -2255,7 +2298,12 @@
 
   let addMenu = null;
   function closeAddMenu() { if (addMenu) { addMenu.remove(); addMenu = null; } }
-  document.addEventListener('click', (e) => { if (addMenu && !addMenu.contains(e.target) && !e.target.closest('.pnp-add')) closeAddMenu(); });
+  let downInMenu = false;
+  document.addEventListener('mousedown', (e) => { downInMenu = !!(addMenu && addMenu.contains(e.target)); }, true);
+  document.addEventListener('click', (e) => {
+    if (addMenu && !downInMenu && !addMenu.contains(e.target) && !e.target.closest('.pnp-add')) closeAddMenu();
+    downInMenu = false;
+  });
 
   function openAddMenu(btn, tag) {
     closeAddMenu();
