@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.23.0
+// @version      1.24.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -72,28 +72,45 @@
   const TTL = 7 * 24 * 3600 * 1000;
   const MAX_NOVELS = 3000;
   const MAX_TR = 6000;
+  const MAX_CHARS = 3000000;      // total text kept per cache (summaries can be long)
+  const MAX_LEARNED = 20000;      // names learned from Pixiv's tag translations
   let novelCache = GM_getValue('novelCache', {});
   let trCache = GM_getValue('trCache', {});
   let learned = GM_getValue('learnedNames', {}); // from Pixiv's own tag translations
   let saveTimer = null;
 
+  // Drop expired entries, then the oldest until both the count and the total size fit.
   function prune(obj, max) {
     const now = Date.now();
-    for (const k of Object.keys(obj)) if (now - obj[k].t > TTL) delete obj[k];
-    const keys = Object.keys(obj);
-    if (keys.length > max) {
-      keys.sort((a, b) => obj[a].t - obj[b].t);
-      for (const k of keys.slice(0, keys.length - max)) delete obj[k];
+    for (const k of Object.keys(obj)) if (!obj[k] || now - obj[k].t > TTL) delete obj[k];
+    const keys = Object.keys(obj).sort((a, b) => obj[a].t - obj[b].t);
+    const size = (k) => k.length + JSON.stringify(obj[k]).length;
+    let total = 0;
+    for (const k of keys) total += size(k);
+    let i = 0;
+    while (i < keys.length && (keys.length - i > max || total > MAX_CHARS)) {
+      total -= size(keys[i]);
+      delete obj[keys[i]];
+      i++;
     }
   }
-  function scheduleSave() {
+  function pruneLearned() {
+    const keys = Object.keys(learned); // oldest first (insertion order)
+    if (keys.length <= MAX_LEARNED) return;
+    for (const k of keys.slice(0, keys.length - MAX_LEARNED)) delete learned[k];
+    glossaryList = null;
+    normIndex = null;
+  }
+  // Save only the caches that changed.
+  const dirty = new Set();
+  function scheduleSave(which) {
+    if (which) dirty.add(which); else ['novel', 'tr', 'learned'].forEach((w) => dirty.add(w));
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      prune(novelCache, MAX_NOVELS);
-      prune(trCache, MAX_TR);
-      GM_setValue('novelCache', novelCache);
-      GM_setValue('trCache', trCache);
-      GM_setValue('learnedNames', learned);
+      if (dirty.has('novel')) { prune(novelCache, MAX_NOVELS); GM_setValue('novelCache', novelCache); }
+      if (dirty.has('tr')) { prune(trCache, MAX_TR); GM_setValue('trCache', trCache); }
+      if (dirty.has('learned')) { pruneLearned(); GM_setValue('learnedNames', learned); }
+      dirty.clear();
     }, 1500);
   }
 
@@ -265,7 +282,7 @@
         changed = true;
       }
     }
-    if (changed) { glossaryList = null; normIndex = null; scheduleSave(); }
+    if (changed) { glossaryList = null; normIndex = null; scheduleSave('learned'); }
   }
 
   // Pixiv's search and work data carry "tagTranslation" maps like
@@ -491,7 +508,7 @@
       try {
         const out = await llmTranslate(text);
         trCache[key] = { v: out, t: Date.now() };
-        scheduleSave();
+        scheduleSave('tr');
         return out;
       } catch (e) {
         llmDownUntil = Date.now() + 60000; // don't keep waiting on it; use the normal translator for a minute
@@ -514,7 +531,7 @@
     if (out == null) out = await googleTranslate(pre);
 
     trCache[key] = { v: out, t: Date.now() };
-    scheduleSave();
+    scheduleSave('tr');
     return out;
   }
 
@@ -612,7 +629,7 @@
           const content = await getContent(eps[i].id);
           sum = await plotSummary(eps[i].title, plain(content), data.tags, ctl, 'Episode ' + (i + 1) + '/' + eps.length + ': ');
           trCache[k] = { v: sum, t: Date.now() };
-          scheduleSave();
+          scheduleSave('tr');
         }
         parts.push('Episode ' + (i + 1) + (eps[i].title ? ' — ' + eps[i].title : '') + '\n' + sum);
       }
@@ -640,7 +657,7 @@
       }
     }
     trCache[key] = { v: out, t: Date.now() };
-    scheduleSave();
+    scheduleSave('tr');
     return out;
   }
 
@@ -657,12 +674,16 @@
   // ---------------------------------------------------------------- pixiv data
   const queue = [];
   let active = 0;
-  function enqueue(fn) {
-    return new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); pump(); });
+  // `wanted` (optional): checked when the request's turn comes; if it says no
+  // (its card left the page), the request is dropped instead of sent.
+  const GONE = 'no longer on the page';
+  function enqueue(fn, wanted) {
+    return new Promise((resolve, reject) => { queue.push({ fn, resolve, reject, wanted }); pump(); });
   }
   function pump() {
     while (active < 2 && queue.length) {
-      const { fn, resolve, reject } = queue.shift();
+      const { fn, resolve, reject, wanted } = queue.shift();
+      if (wanted && !wanted()) { reject(new Error(GONE)); continue; }
       active++;
       fn().then(resolve, reject).finally(() => setTimeout(() => { active--; pump(); }, 400));
     }
@@ -749,7 +770,7 @@
   }
 
   // Series ("compilations" on listings): the series' own description plus its episodes.
-  async function getSeries(sid) {
+  async function getSeries(sid, wanted) {
     const key = 's' + sid;
     const hit = novelCache[key];
     if (hit && hit.v === 2 && Date.now() - hit.t < TTL) return hit;
@@ -803,12 +824,12 @@
         links: [],
       };
       novelCache[key] = data;
-      scheduleSave();
+      scheduleSave('novel');
       return data;
-    });
+    }, wanted);
   }
 
-  async function getNovel(id) {
+  async function getNovel(id, wanted) {
     const hit = novelCache[id];
     if (hit && hit.v === 3 && Date.now() - hit.t < TTL) return hit;
     return enqueue(async () => {
@@ -848,9 +869,9 @@
         links,
       };
       novelCache[id] = data;
-      scheduleSave();
+      scheduleSave('novel');
       return data;
-    });
+    }, wanted);
   }
 
   // ---------------------------------------------------------------- styles
@@ -1178,7 +1199,7 @@
         const sub = el('div', 'pnp-panel pnp-subpanel');
         sub.textContent = '#' + (i + 1) + ' ' + ep.title + (ep.chars ? ' · ' + kfmt(ep.chars) + ' chars' : '');
         sub.dataset.pnpLazy = ep.id;
-        lazyIO.observe(sub);
+        watch(lazyIO, sub);
         box.appendChild(sub);
       });
       panel.appendChild(box);
@@ -1191,7 +1212,7 @@
         const sub = el('div', 'pnp-panel pnp-subpanel');
         sub.textContent = l.label || ((l.series ? 'Series ' : 'Novel ') + l.id);
         sub.dataset.pnpLazy = (l.series ? 's' : '') + l.id;
-        lazyIO.observe(sub);
+        watch(lazyIO, sub);
         box.appendChild(sub);
       }
       if (data.links.length >= 3) box.open = !root || box.open;
@@ -1295,10 +1316,36 @@
     else if (settings.autoTranslate) doTranslate();
   }
 
+  // Observers keep the elements they watch alive, so every watch is recorded and
+  // elements that leave the page (Pixiv swapping pages, cards rebuilt) are let go.
+  const watching = new Map(); // element -> Set of observers
+  function watch(obs, elx) {
+    obs.observe(elx);
+    if (!watching.has(elx)) watching.set(elx, new Set());
+    watching.get(elx).add(obs);
+  }
+  function unwatch(obs, elx) {
+    obs.unobserve(elx);
+    const set = watching.get(elx);
+    if (set) { set.delete(obs); if (!set.size) watching.delete(elx); }
+  }
+  function releaseDetached() {
+    for (const [elx, set] of watching) {
+      if (elx.isConnected) continue;
+      for (const obs of set) obs.unobserve(elx);
+      watching.delete(elx);
+      growTimers.delete(elx);
+    }
+    for (const [tag, spans] of mtQueue) {
+      const live = spans.filter((sp) => sp.isConnected);
+      if (live.length) mtQueue.set(tag, live); else mtQueue.delete(tag);
+    }
+  }
+
   const lazyIO = new IntersectionObserver((entries) => {
     for (const en of entries) {
       if (!en.isIntersecting) continue;
-      lazyIO.unobserve(en.target);
+      unwatch(lazyIO, en.target);
       loadInto(en.target, en.target.dataset.pnpLazy, null);
     }
   }, { rootMargin: '200px' });
@@ -1325,7 +1372,8 @@
   function loadInto(panel, id, root) {
     panel.textContent = 'Loading…';
     const key = String(id);
-    (key.startsWith('s') ? getSeries(key.slice(1)) : getNovel(key)).then(
+    const wanted = () => panel.isConnected;
+    (key.startsWith('s') ? getSeries(key.slice(1), wanted) : getNovel(key, wanted)).then(
       (data) => {
         const d = Object.assign({ id }, data);
         if (!d.seriesOrder && panel.dataset && panel.dataset.num) { d.seriesOrder = Number(panel.dataset.num); d.seriesId = d.seriesId || currentSeries(); }
@@ -1333,7 +1381,11 @@
         if (root) growCard(root);
         if (panel.__onData) panel.__onData(data);
       },
-      (e) => { panel.textContent = ''; panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + errText(e))); }
+      (e) => {
+        if (e && e.message === GONE) return;
+        panel.textContent = '';
+        panel.appendChild(el('span', 'pnp-err', 'Could not load: ' + errText(e)));
+      }
     );
   }
 
@@ -1362,7 +1414,7 @@
   const io = new IntersectionObserver((entries) => {
     for (const en of entries) {
       if (!en.isIntersecting) continue;
-      io.unobserve(en.target);
+      unwatch(io, en.target);
       const root = en.target;
       const panel = root.querySelector(':scope > .pnp-panel');
       if (panel && !panel.dataset.loaded) { panel.dataset.loaded = '1'; loadInto(panel, root.dataset.pnpId, root); }
@@ -1384,12 +1436,20 @@
       panel.style.flex = '0 0 100%';
     }
     root.appendChild(panel);
-    if (window.ResizeObserver) {
-      let t = null;
-      new ResizeObserver(() => { clearTimeout(t); t = setTimeout(() => growCard(root), 50); }).observe(panel);
-    }
+    if (cardResize) { panelRoot.set(panel, root); watch(cardResize, panel); }
     growCard(root);
   }
+  // One observer for every card's info box (not one per card), keyed weakly.
+  const panelRoot = new WeakMap();
+  const growTimers = new Map();
+  const cardResize = window.ResizeObserver ? new ResizeObserver((entries) => {
+    for (const en of entries) {
+      const root = panelRoot.get(en.target);
+      if (!root || !root.isConnected) continue;
+      clearTimeout(growTimers.get(en.target));
+      growTimers.set(en.target, setTimeout(() => { growTimers.delete(en.target); if (root.isConnected) growCard(root); }, 50));
+    }
+  }) : null;
   const isCardLink = (n) => n.querySelector && n.querySelector(NOVEL_SEL + ',' + SERIES_SEL);
   function growCard(root) {
     let node = root;
@@ -1524,7 +1584,7 @@
       const panel = el('div', 'pnp-panel pnp-incard' + (width && width < 300 ? ' pnp-narrow' : ''));
       panel.addEventListener('click', (e) => { if (e.target.closest('a')) return; e.stopPropagation(); });
       placePanel(root, panel);
-      io.observe(root);
+      watch(io, root);
     }
     if (settings.display === 'cards') {
       for (const [list, items] of lists) {
@@ -1589,7 +1649,7 @@
       panel.__onData = (data) => { if (data.cover && !cover.src) cover.src = data.cover; else if (data.cover) cover.src = data.cover; };
       card.append(link, panel);
       grid.appendChild(card);
-      lazyIO.observe(panel);
+      watch(lazyIO, panel);
     }
   }
 
@@ -1664,7 +1724,7 @@
   }
 
   let scanTimer = null;
-  new MutationObserver(() => { clearTimeout(scanTimer); scanTimer = setTimeout(() => { scan(); scanTags(); }, 300); })
+  new MutationObserver(() => { clearTimeout(scanTimer); scanTimer = setTimeout(() => { releaseDetached(); scan(); scanTags(); }, 300); })
     .observe(document.body, { childList: true, subtree: true });
   scan();
   scanTags();
