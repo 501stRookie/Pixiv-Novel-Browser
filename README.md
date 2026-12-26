@@ -32,9 +32,8 @@ Summaries and better translation using a model on your own computer: free and pr
 - If it isn't running, the script says so and falls back to the normal translator.
 
 ## Translation (free)
-- **Auto** (default): Chrome's built-in on-device translator if its language model is already downloaded, otherwise Google Translate's free endpoint.
-- **Chrome only**: waits for the model to download the first time. Free, on your computer, no limits.
-- **Google only** / **Off**.
+- **Chrome's built-in translator** (default): runs on your computer, free, no limits, nothing sent to Google. The first time, a banner offers **Set up Chrome's translator**: one click downloads the Japanese, Simplified Chinese and Traditional Chinese models (Chrome only allows the download from a click). Needs desktop Chrome 138 or newer; in other browsers, use the local LLM or Google.
+- **Chrome's translator, Google as backup**, **Google only** (can be rate-limited), or **Off**.
 
 Each title, blurb and tag is translated on its own with its own language, so pages mixing Japanese and Chinese work (this isn't Chrome's whole-page translate). The language comes from kana, from characters only Simplified Chinese, Traditional Chinese or Japanese use, from Chrome's language detector where available, and otherwise from the novel the text belongs to. Requests are batched per language.
 

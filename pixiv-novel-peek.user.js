@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.26.0
+// @version      1.27.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,8 @@
 
   // ---------------------------------------------------------------- settings
   const DEFAULTS = {
-    engine: 'auto',        // auto | chrome | google | off
+    engine: 'chrome',      // chrome | auto (Chrome, Google as backup) | google | off
+    engineVer: 2,
     autoTranslate: true,   // translate as soon as a card loads
     glossary: '',          // "日本語 = English" one per line (single names and terms)
     glossaryVer: 0,
@@ -43,6 +44,7 @@
   const stored = GM_getValue('settings', {});
   const settings = Object.assign({}, DEFAULTS, stored);
   settings.llm = Object.assign({}, DEFAULTS.llm, stored.llm || {});
+  if (stored.engineVer !== 2) { if (!stored.engine || stored.engine === 'auto') settings.engine = 'chrome'; settings.engineVer = 2; }
   if (stored.displayVer !== 3) { settings.display = 'cards'; settings.displayVer = 3; } // script-built cards by default
   const saveSettings = () => GM_setValue('settings', settings);
 
@@ -396,22 +398,87 @@
 
   const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 
-  // In "auto" mode Chrome's translator is used only once its language model is
-  // already on the device; "chrome" mode is allowed to wait for the download.
-  const chromeTranslators = {};
-  function chromeTranslator(src, allowDownload) {
-    if (!('Translator' in W)) return Promise.resolve(null);
-    const key = src + (allowDownload ? '+dl' : '');
-    if (!chromeTranslators[key]) {
-      chromeTranslators[key] = (async () => {
-        const opts = { sourceLanguage: src, targetLanguage: 'en' };
-        const avail = await withTimeout(W.Translator.availability(opts), 5000);
-        if (avail === 'unavailable') return null;
-        if (avail !== 'available' && !allowDownload) return null;
-        return await withTimeout(W.Translator.create(opts), allowDownload ? 120000 : 10000);
-      })().catch(() => { if (allowDownload) delete chromeTranslators[key]; return null; });
+  // Chrome's built-in translator: on your computer, free, no limits. Each language needs a
+  // one-time model download, which Chrome only allows from a click (see setupChromeTranslator).
+  const CHROME_LANGS = ['ja', 'zh', 'zh-Hant'];
+  const LANG_NAME = { ja: 'Japanese', zh: 'Simplified Chinese', 'zh-Hant': 'Traditional Chinese' };
+  const hasChromeTranslator = () => { try { return 'Translator' in W; } catch (e) { return false; } };
+  const NO_CHROME_MSG = "This browser doesn't have Chrome's built-in translator (it needs desktop Chrome 138 or newer). " +
+    'Turn on the local LLM, or choose Google, in ⚙.';
+  function needsSetup(lang) {
+    const e = new Error("Chrome's translator needs a one-time download for " + (LANG_NAME[lang] || lang) +
+      '. Use "Set up Chrome\'s translator" in the banner at the top.');
+    e.code = 'PNP_SETUP';
+    return e;
+  }
+  const chromeTranslators = {}; // language -> translator
+  const chromeMissingAt = {};   // language -> when it was last found not downloaded
+  async function chromeAvail(lang) {
+    try { return await withTimeout(W.Translator.availability({ sourceLanguage: lang, targetLanguage: 'en' }), 5000); }
+    catch (e) { return 'unavailable'; }
+  }
+  // A translator for `src`, only if its model is already downloaded (no prompt, no waiting).
+  async function chromeTranslator(src) {
+    if (!hasChromeTranslator()) return null;
+    if (chromeTranslators[src]) return chromeTranslators[src];
+    if (Date.now() - (chromeMissingAt[src] || 0) < 20000) return null;
+    let lang = src;
+    let avail = await chromeAvail(lang);
+    if (avail === 'unavailable' && lang === 'zh-Hant') { lang = 'zh'; avail = await chromeAvail(lang); }
+    if (avail !== 'available') { chromeMissingAt[src] = Date.now(); return null; }
+    try {
+      const tr = await withTimeout(W.Translator.create({ sourceLanguage: lang, targetLanguage: 'en' }), 15000);
+      chromeTranslators[src] = tr;
+      return tr;
+    } catch (e) { chromeMissingAt[src] = Date.now(); return null; }
+  }
+  // Download the models. Must run from a click: the downloads start straight away.
+  async function setupChromeTranslator(onProgress) {
+    if (!hasChromeTranslator()) throw new Error(NO_CHROME_MSG);
+    const results = await Promise.all(CHROME_LANGS.map((lang) => W.Translator.create({
+      sourceLanguage: lang,
+      targetLanguage: 'en',
+      monitor(m) { m.addEventListener('downloadprogress', (e) => onProgress && onProgress(lang, e.loaded)); },
+    }).then((tr) => ({ lang, tr }), (err) => ({ lang, err }))));
+    for (const r of results) {
+      delete chromeMissingAt[r.lang];
+      if (r.tr) chromeTranslators[r.lang] = r.tr;
     }
-    return chromeTranslators[key];
+    if (!results.some((r) => r.tr)) throw new Error("Chrome couldn't download its translator: " + errText(results[0].err));
+    return results;
+  }
+
+  // One banner per page while the download is needed.
+  let setupBanner = null;
+  function showSetupBanner() {
+    if (setupBanner || !hasChromeTranslator()) return;
+    setupBanner = el('div', 'pnp-banner');
+    const msg = el('span', null, "Translations use Chrome's built-in translator, which needs a one-time download " +
+      '(Japanese and Chinese, on your computer, free).');
+    const go = el('button', 'pnp-btn pnp-primary', "Set up Chrome's translator");
+    const x = el('button', 'pnp-btn', '×');
+    x.title = 'Hide';
+    setupBanner.append(msg, go, x);
+    x.addEventListener('click', () => { setupBanner.remove(); });
+    go.addEventListener('click', async () => {
+      go.disabled = true;
+      const pct = {};
+      const paint = () => { go.textContent = 'Downloading… ' + CHROME_LANGS.map((l) => (LANG_NAME[l] || l) + ' ' + Math.round((pct[l] || 0) * 100) + '%').join(', '); };
+      paint();
+      try {
+        const res = await setupChromeTranslator((lang, frac) => { pct[lang] = frac; paint(); });
+        const failed = res.filter((r) => !r.tr).map((r) => LANG_NAME[r.lang] || r.lang);
+        msg.textContent = "Chrome's translator is ready." + (failed.length ? ' (Not available: ' + failed.join(', ') + ')' : '');
+        go.remove();
+        setTimeout(() => { if (setupBanner) setupBanner.remove(); }, 4000);
+        rerenderAll();
+      } catch (err) {
+        go.disabled = false;
+        go.textContent = 'Try again';
+        msg.textContent = errText(err);
+      }
+    });
+    document.body.appendChild(setupBanner);
   }
 
   // Turn whatever a failed request hands back into a sentence.
@@ -588,15 +655,17 @@
     const pre = applyGlossary(text);
     let out = null;
     if (settings.engine === 'auto' || settings.engine === 'chrome') {
-      const tr = await chromeTranslator(lang, settings.engine === 'chrome');
+      if (settings.engine === 'chrome' && !hasChromeTranslator()) throw new Error(NO_CHROME_MSG);
+      const tr = await chromeTranslator(lang);
       if (tr) {
         try { out = await withTimeout(tr.translate(pre), 20000); } catch (e) { out = null; }
       }
       if (out == null && settings.engine === 'chrome') {
-        throw new Error("Chrome's built-in translator isn't available. Click Translate once to let it download, or switch to Google in settings.");
+        showSetupBanner();
+        throw needsSetup(lang);
       }
     }
-    if (out == null) out = await googleTranslate(pre, lang);
+    if (out == null) out = await googleTranslate(pre, lang); // only for "Google" and "Chrome, Google as backup"
 
     trCache[key] = { v: out, t: Date.now() };
     scheduleSave('tr');
@@ -1012,6 +1081,9 @@
   .pnp-card .pnp-desc{max-height:16em}
   .pnp-taglink{color:var(--pnp-tag);text-decoration:none}
   .pnp-taglink:hover{text-decoration:underline}
+  .pnp-banner{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483300;display:flex;gap:10px;align-items:center;
+    background:var(--pnp-bg);color:var(--pnp-text);padding:10px 14px;border-radius:12px;box-shadow:var(--pnp-shadow);font-size:13px;max-width:92vw}
+  .pnp-banner .pnp-btn{line-height:30px;padding:0 14px}
   .pnp-r18{color:#ff4060;font-weight:700}
   .pnp-author{color:var(--pnp-text);text-decoration:none;font-weight:700}
   .pnp-author:hover{text-decoration:underline}
@@ -1385,8 +1457,9 @@
       } catch (e) {
         trBtn.disabled = false;
         trBtn.textContent = 'Translate';
-        panel.querySelectorAll(':scope > .pnp-err').forEach((x) => x.remove());
-        panel.appendChild(el('div', 'pnp-err', errText(e)));
+        panel.querySelectorAll(':scope > .pnp-err, :scope > .pnp-setupnote').forEach((x) => x.remove());
+        if (e && e.code === 'PNP_SETUP') panel.appendChild(el('div', 'pnp-note pnp-setupnote', "Waiting for Chrome's translator to be set up (banner at the top)."));
+        else panel.appendChild(el('div', 'pnp-err', errText(e)));
       }
     }
     trBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); doTranslate(); });
@@ -1836,7 +1909,7 @@
           sp.classList.add('pnp-mt');
           sp.title = 'Machine guess (no Pixiv translation for this tag)';
         }));
-      } catch (e) { /* leave untranslated */ }
+      } catch (e) { if (e && e.code === 'PNP_SETUP') showSetupBanner(); /* otherwise leave untranslated */ }
     }
     if (mtQueue.size) mtTimer = setTimeout(flushTagMT, 600);
   }
@@ -1877,9 +1950,9 @@
     const engLabel = el('label', null, 'Translator: ');
     const eng = el('select');
     for (const [v, t] of [
-      ['auto', "Chrome's built-in (free, on your device), else Google"],
-      ['chrome', "Chrome's built-in only"],
-      ['google', 'Google Translate (free)'],
+      ['chrome', "Chrome's built-in translator (on your computer, free, no limits)"],
+      ['auto', "Chrome's translator, Google as backup"],
+      ['google', 'Google Translate only (free, can be rate-limited)'],
       ['off', 'Off (original text only)'],
     ]) {
       const o = el('option', null, t);
@@ -1889,6 +1962,24 @@
     }
     engLabel.appendChild(eng);
     m.appendChild(engLabel);
+    const chromeRow = el('div', 'pnp-addmenu-row');
+    const chromeBtn = el('button', 'pnp-btn', "Set up / check Chrome's translator");
+    const chromeStatus = el('span', 'pnp-note');
+    chromeRow.append(chromeBtn, chromeStatus);
+    m.appendChild(chromeRow);
+    chromeBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      if (!hasChromeTranslator()) { chromeStatus.textContent = NO_CHROME_MSG; return; }
+      const pct = {};
+      chromeStatus.textContent = 'Checking…';
+      try {
+        const res = await setupChromeTranslator((lang, frac) => {
+          pct[lang] = frac;
+          chromeStatus.textContent = 'Downloading… ' + CHROME_LANGS.map((l) => (LANG_NAME[l] || l) + ' ' + Math.round((pct[l] || 0) * 100) + '%').join(', ');
+        });
+        chromeStatus.textContent = res.map((r) => (LANG_NAME[r.lang] || r.lang) + (r.tr ? ': ready' : ': not available')).join(' · ');
+      } catch (err) { chromeStatus.textContent = errText(err); }
+    });
 
     const autoLabel = el('label');
     const auto = el('input');
