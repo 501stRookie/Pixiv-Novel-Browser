@@ -33,8 +33,12 @@ Summaries and better translation using a model on your own computer: free and pr
 
 ## Translation (free)
 - **Auto** (default): Chrome's built-in on-device translator if its language model is already downloaded, otherwise Google Translate's free endpoint.
-- **Chrome only**: waits for the model to download the first time.
+- **Chrome only**: waits for the model to download the first time. Free, on your computer, no limits.
 - **Google only** / **Off**.
+
+Each title, blurb and tag is translated on its own with its own language, so pages mixing Japanese and Chinese work (this isn't Chrome's whole-page translate). The language comes from kana, from characters only Simplified Chinese, Traditional Chinese or Japanese use, from Chrome's language detector where available, and otherwise from the novel the text belongs to. Requests are batched per language.
+
+If Google starts refusing (too many requests), the script pauses Google for 30 minutes in every tab and says so; Chrome's translator and the local LLM keep working.
 
 ## Install
 1. Install [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).

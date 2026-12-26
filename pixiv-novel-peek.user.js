@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.25.0
+// @version      1.26.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -246,7 +246,7 @@
   // Titles: 【R18】【五悠】 style labels are looked up/translated one by one,
   // then the rest of the title goes through the glossary and the translator.
   const LABEL_RE = /【([^】]*)】|［([^］]*)］|\[([^\]]*)\]/g;
-  async function translateTitle(title) {
+  async function translateTitle(title, hint) {
     if (!title || !CJK.test(title)) return title;
     const labels = [];
     const rest = title.replace(LABEL_RE, (m, a, b, c) => { labels.push((a || b || c || '').trim()); return ' '; }).trim();
@@ -254,10 +254,10 @@
     for (const lab of labels) {
       const parts = lab.split(/\s*[/／・,，、]\s*/).filter(Boolean);
       const tr = [];
-      for (const part of parts) tr.push(lookupTerm(part) || (CJK.test(part) ? await translateText(part) : part));
+      for (const part of parts) tr.push(lookupTerm(part) || (CJK.test(part) ? await translateText(part, hint) : part));
       outLabels.push('[' + tr.join(' / ') + ']');
     }
-    const main = rest ? await translateText(rest) : '';
+    const main = rest ? await translateText(rest, hint) : '';
     return (outLabels.join(' ') + ' ' + main).trim();
   }
   function getGlossaryList() {
@@ -339,11 +339,60 @@
   }, 0);
 
   // ---------------------------------------------------------------- translation
-  function detectLang(text) {
+  // Which language a piece of text is in: 'ja', 'zh' (Simplified), 'zh-Hant' (Traditional) or null.
+  // Kana means Japanese. Kanji-only text is told apart by characters only one
+  // writing system uses; if that's still unclear, `hint` (the novel's language) decides.
+  // Each list holds characters that only that writing system uses (shared ones like 来, 時, 書 are left out).
+  const ONLY_SIMP = new Set('这们说么个时发经过还让给关见现样实问书长门车东为从对开热爱难级战线边谁吗请谢话语读买卖钱银铁错觉电视乐亲爷妈兴应该虽带师顾颜脸负杀伤欢里妈');
+  const ONLY_TRAD = new Set('這們說麼來會學發經沒讓關樣實點與從對戰邊嗎讀寫賣錢鐵覺樂媽應雖帶顏臉戀歡裡妳臺灣');
+  const ONLY_JA = new Set('気広売読変様沢円駅図団歳労効戦権鉄関々〆込畑峠働辺楽薬険検験継続縦総徳');
+  const ZH_PARTICLES = new Set('呢吧啊吗嗎嘛呀哦喔');
+  function detectLang(text, hint) {
+    if (!text || !CJK.test(text)) return null;
     if (KANA.test(text)) return 'ja';
-    if (CJK.test(text)) return 'zh';
-    return null;
+    let simp = 0, trad = 0, ja = 0;
+    let zh = 0;
+    for (const ch of text) {
+      if (ONLY_SIMP.has(ch)) simp++;
+      if (ONLY_TRAD.has(ch)) trad++;
+      if (ONLY_JA.has(ch)) ja++;
+      if (ZH_PARTICLES.has(ch)) zh++;
+    }
+    if (ja > simp + trad + zh) return 'ja';
+    if (simp > trad) return 'zh';
+    if (trad > simp) return 'zh-Hant';
+    if (zh) return hint === 'zh-Hant' ? 'zh-Hant' : 'zh';
+    return hint || 'zh';
   }
+  const strongLang = (text) => KANA.test(text) ||
+    [...text].some((ch) => ONLY_SIMP.has(ch) || ONLY_TRAD.has(ch) || ONLY_JA.has(ch) || ZH_PARTICLES.has(ch));
+
+  // Chrome's on-device language detector, when available, for text the rules above can't settle.
+  let langDetector;
+  function chromeDetector() {
+    if (langDetector !== undefined) return langDetector;
+    langDetector = (async () => {
+      if (!('LanguageDetector' in W)) return null;
+      const avail = await withTimeout(W.LanguageDetector.availability(), 5000);
+      if (avail !== 'available') return null;
+      return withTimeout(W.LanguageDetector.create(), 10000);
+    })().catch(() => null);
+    return langDetector;
+  }
+  async function langOf(text, hint) {
+    const quick = detectLang(text, hint);
+    if (!quick || strongLang(text) || (hint && text.length < 8)) return quick;
+    try {
+      const det = await chromeDetector();
+      if (det) {
+        const res = await withTimeout(det.detect(text), 3000);
+        const top = res && res.find((r) => /^(ja|zh)/.test(r.detectedLanguage) && r.confidence > 0.5);
+        if (top) return top.detectedLanguage === 'ja' ? 'ja' : (/Hant|TW|HK/i.test(top.detectedLanguage) ? 'zh-Hant' : 'zh');
+      }
+    } catch (e) { /* fall back to the rules */ }
+    return quick;
+  }
+  const GOOGLE_LANG = { ja: 'ja', zh: 'zh-CN', 'zh-Hant': 'zh-TW' };
 
   const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 
@@ -375,14 +424,31 @@
     try { return JSON.stringify(e).slice(0, 200); } catch (x) { return String(e); }
   }
 
-  function googleChunk(text) {
+  // When Google starts refusing (too many requests), stop asking it for 30 minutes,
+  // in every tab, instead of retrying on every card.
+  const BLOCK_MS = 30 * 60 * 1000;
+  const googleBlockedUntil = () => Number(GM_getValue('googleBlockedUntil', 0)) || 0;
+  function googleBlockedError() {
+    const until = new Date(googleBlockedUntil()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return new Error('Google is limiting free translations right now, so they are paused until ' + until +
+      ". Chrome's translator or the local LLM (⚙) keep working.");
+  }
+  function blockGoogle() { GM_setValue('googleBlockedUntil', Date.now() + BLOCK_MS); return googleBlockedError(); }
+
+  function googleChunk(text, lang) {
+    if (Date.now() < googleBlockedUntil()) return Promise.reject(googleBlockedError());
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET',
-        url: 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=' +
-          encodeURIComponent(text),
+        url: 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' + (GOOGLE_LANG[lang] || 'auto') +
+          '&tl=en&dt=t&q=' + encodeURIComponent(text),
         timeout: 15000,
+        redirect: 'manual', // Google's "unusual traffic" redirect is a block, not something to follow
         onload: (r) => {
+          if (r.status === 429 || (r.status >= 300 && r.status < 400) || /\/sorry\//.test(r.finalUrl || '')) {
+            reject(blockGoogle());
+            return;
+          }
           if (r.status !== 200) {
             reject(new Error('Google Translate answered HTTP ' + r.status +
               (r.status === 429 ? ' (too many requests; wait a while, or switch translator in ⚙)' : '')));
@@ -399,7 +465,7 @@
       });
     });
   }
-  async function googleTranslate(text) {
+  async function googleTranslate(text, lang) {
     // keep each request short: split on line breaks into ~1200-char chunks
     const lines = text.split('\n');
     const chunks = [];
@@ -410,7 +476,7 @@
     }
     chunks.push(cur);
     const out = [];
-    for (const c of chunks) out.push(c.trim() ? await googleChunk(c) : c);
+    for (const c of chunks) out.push(c.trim() ? await googleChunk(c, lang) : c);
     return out.join('\n');
   }
 
@@ -497,11 +563,13 @@
     return llmChat(LLM_RULES, user);
   }
 
-  async function translateText(text) {
+  // hint: the language of the novel this text belongs to. force: use this language as is.
+  async function translateText(text, hint, force) {
     if (!text || !CJK.test(text)) return text;
     const useLlm = llmOn() && settings.llm.translate && Date.now() > llmDownUntil;
     if (!useLlm && settings.engine === 'off') return text;
-    const key = (useLlm ? 'llm:' + settings.llm.model : settings.engine) + '|' + settings.glossaryVer + '.' + BUILTIN_VER + '|' + text;
+    const lang = useLlm ? '' : (force || await langOf(text, hint) || 'ja');
+    const key = (useLlm ? 'llm:' + settings.llm.model : settings.engine + ':' + lang) + '|' + settings.glossaryVer + '.' + BUILTIN_VER + '|' + text;
     if (trCache[key]) return trCache[key].v;
 
     if (useLlm) {
@@ -520,7 +588,7 @@
     const pre = applyGlossary(text);
     let out = null;
     if (settings.engine === 'auto' || settings.engine === 'chrome') {
-      const tr = await chromeTranslator(detectLang(text) || 'ja', settings.engine === 'chrome');
+      const tr = await chromeTranslator(lang, settings.engine === 'chrome');
       if (tr) {
         try { out = await withTimeout(tr.translate(pre), 20000); } catch (e) { out = null; }
       }
@@ -528,7 +596,7 @@
         throw new Error("Chrome's built-in translator isn't available. Click Translate once to let it download, or switch to Google in settings.");
       }
     }
-    if (out == null) out = await googleTranslate(pre);
+    if (out == null) out = await googleTranslate(pre, lang);
 
     trCache[key] = { v: out, t: Date.now() };
     scheduleSave('tr');
@@ -661,13 +729,23 @@
     return out;
   }
 
-  async function translateMany(list) {
+  // Several short texts at once, batched per language so Japanese and Chinese
+  // never share a request (one language per request would mistranslate the rest).
+  async function translateMany(list, hint) {
     if (!list.length) return [];
-    const joined = list.map((s) => s.replace(/\n/g, ' ')).join('\n');
-    const res = (await translateText(joined)).split('\n');
-    if (res.length === list.length) return res.map((s) => s.trim());
-    const out = [];
-    for (const s of list) out.push((await translateText(s)).trim());
+    const out = new Array(list.length);
+    const byLang = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const lang = await langOf(list[i], hint) || 'ja';
+      if (!byLang.has(lang)) byLang.set(lang, []);
+      byLang.get(lang).push(i);
+    }
+    for (const [lang, idx] of byLang) {
+      const joined = idx.map((i) => list[i].replace(/\n/g, ' ')).join('\n');
+      const res = (await translateText(joined, hint, lang)).split('\n');
+      if (res.length === idx.length) idx.forEach((i, k) => { out[i] = res[k].trim(); });
+      else for (const i of idx) out[i] = (await translateText(list[i], hint, lang)).trim();
+    }
     return out;
   }
 
@@ -1279,19 +1357,21 @@
       trBtn.disabled = true;
       trBtn.textContent = 'Translating…';
       try {
-        if (CJK.test(data.title)) titleTr.textContent = '→ ' + await translateTitle(data.title);
+        // the novel's own title, description and tags decide the language of its short pieces
+        const novelLang = detectLang(data.title + '\n' + (data.desc || '') + '\n' + data.tags.map((t) => t.tag).join(' '));
+        if (CJK.test(data.title)) titleTr.textContent = '→ ' + await translateTitle(data.title, novelLang);
         if (data.desc && CJK.test(data.desc)) {
-          desc.textContent = await translateText(data.desc);
+          desc.textContent = await translateText(data.desc, novelLang);
           orig.style.display = '';
         }
         if (tocSubs.length) {
           const titles = data.toc.items.map((i) => i.title);
           for (let i = 0; i < titles.length; i++) {
-            if (CJK.test(titles[i])) tocSubs[i].textContent = '→ ' + await translateTitle(titles[i]);
+            if (CJK.test(titles[i])) tocSubs[i].textContent = '→ ' + await translateTitle(titles[i], novelLang);
           }
         }
         if (needMT.length) {
-          const tr = await translateMany(needMT.map((s) => s.t.tag));
+          const tr = await translateMany(needMT.map((s) => s.t.tag), novelLang);
           tr.forEach((s, i) => {
             needMT[i].span.textContent = '≈' + s;
             needMT[i].span.classList.add('pnp-mt');
@@ -1338,7 +1418,7 @@
     }
     for (const [tag, spans] of mtQueue) {
       const live = spans.filter((sp) => sp.isConnected);
-      if (live.length) mtQueue.set(tag, live); else mtQueue.delete(tag);
+      if (live.length) mtQueue.set(tag, live); else { mtQueue.delete(tag); mtHint.delete(tag); }
     }
   }
 
@@ -1677,6 +1757,7 @@
 
   // English names + merging for tag links anywhere on Pixiv (artworks too).
   const mtQueue = new Map(); // tag -> [spans]
+  const mtHint = new Map();  // tag -> language of the card it was found in
   let mtTimer = null;
   // Pixiv shows its own English name next to many tags (inside the link, or as
   // the next element). Returns that name and the element it's in, if any.
@@ -1727,6 +1808,11 @@
       } else if (CJK.test(tag) && !shown && settings.engine !== 'off' && settings.autoTranslate) {
         if (!mtQueue.has(tag)) mtQueue.set(tag, []);
         mtQueue.get(tag).push(span);
+        // a tag's language follows the card (or list item) it sits in
+        if (!mtHint.has(tag)) {
+          const ctx = a.closest('li, [data-pnp-id], article, section');
+          mtHint.set(tag, ctx ? detectLang(ctx.textContent.slice(0, 600)) : null);
+        }
       }
     }
     if (mtQueue.size) { clearTimeout(mtTimer); mtTimer = setTimeout(flushTagMT, 600); }
@@ -1734,14 +1820,24 @@
   async function flushTagMT() {
     const batch = [...mtQueue.entries()].slice(0, 40);
     for (const [tag] of batch) mtQueue.delete(tag);
-    try {
-      const tr = await translateMany(batch.map(([tag]) => tag));
-      batch.forEach(([, spans], i) => spans.forEach((sp) => {
-        sp.textContent = '≈' + tr[i];
-        sp.classList.add('pnp-mt');
-        sp.title = 'Machine guess (no Pixiv translation for this tag)';
-      }));
-    } catch (e) { /* leave untranslated */ }
+    // one request per language, using each tag's card language as the hint
+    const byHint = new Map();
+    for (const item of batch) {
+      const h = mtHint.get(item[0]) || null;
+      mtHint.delete(item[0]);
+      if (!byHint.has(h)) byHint.set(h, []);
+      byHint.get(h).push(item);
+    }
+    for (const [hint, items] of byHint) {
+      try {
+        const tr = await translateMany(items.map(([tag]) => tag), hint);
+        items.forEach(([, spans], i) => spans.forEach((sp) => {
+          sp.textContent = '≈' + tr[i];
+          sp.classList.add('pnp-mt');
+          sp.title = 'Machine guess (no Pixiv translation for this tag)';
+        }));
+      } catch (e) { /* leave untranslated */ }
+    }
     if (mtQueue.size) mtTimer = setTimeout(flushTagMT, 600);
   }
 
