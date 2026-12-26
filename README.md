@@ -21,7 +21,7 @@ A free userscript that makes Pixiv novel listings easier to browse. No paid APIs
 - **Your glossary.** `a | b | c = Name` merges tags Pixiv hasn't linked.
 
 ## Cards
-On novel lists (search, ranking, bookmarks, user pages, series pages) the script replaces Pixiv's grid with its own cards in Pixiv's style: cover, full and translated title, author, length, likes, date, R-18 mark, full description, merged tags with **+**, contents or episodes, and summary. **Card view / Pixiv view** above the list switches back to Pixiv's own grid; Pixiv's page buttons keep working. Carousels are left as they are. ⚙ can instead put the info inside Pixiv's own cards, or in a hover popup.
+On novel lists (search, ranking, bookmarks, user pages, series pages) the script replaces Pixiv's cards with its own in Pixiv's style: cover, full and translated title, author, length, likes, date, R-18 mark, full description, merged tags with **+**, contents or episodes, and summary. **Card view / Pixiv view** above the list switches back to Pixiv's own grid; Pixiv's page buttons, headings and a user page's tag filter stay as they are. Carousels are left as they are. ⚙ can instead put the info inside Pixiv's own cards, or in a hover popup.
 
 ## Local LLM (optional, off by default)
 Summaries and better translation using a model on your own computer: free and private. Turn it on or off with the **AI** pill in any popup, the userscript menu, or ⚙.

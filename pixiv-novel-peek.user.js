@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv Novel Peek
 // @namespace    pixiv-novel-peek
-// @version      1.24.0
+// @version      1.25.0
 // @description  English tags with merged aliases across Pixiv, alias search, and descriptions plus contents lists on novel listings. Free translation (Chrome's built-in translator or Google), with your own name glossary.
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
@@ -1604,6 +1604,16 @@
     if (hidden) list.style.setProperty('display', 'none', 'important');
     else list.style.removeProperty('display');
   }
+  // Hide Pixiv's cards. If the list holds only cards, hide the whole list; if it also
+  // holds other things (a "Works" heading, a tag filter...), hide just the cards.
+  const hideEl = (n, hidden) => { if (hidden) n.style.setProperty('display', 'none', 'important'); else n.style.removeProperty('display'); };
+  function applyHidden(list, view, hidden) {
+    if (view.__whole) setListHidden(list, hidden);
+    else { setListHidden(list, false); for (const r of view.__roots || []) if (r.isConnected) hideEl(r, hidden); }
+  }
+  const hasContent = (n) => getComputedStyle(n).display !== 'none' &&
+    (n.textContent.trim() || n.querySelector('a, img, button, input, select, svg'));
+
   function buildCards(list, entries) {
     const sig = entries.map(([, it]) => it.id).join(',');
     let view = list.__pnpView;
@@ -1616,17 +1626,29 @@
         cardsB.classList.toggle('pnp-primary', !settings.pixivView);
         pixivB.classList.toggle('pnp-primary', settings.pixivView);
         view.querySelector('.pnp-cards').style.display = settings.pixivView ? 'none' : '';
-        setListHidden(list, !settings.pixivView);
+        applyHidden(list, view, !settings.pixivView);
       };
       cardsB.addEventListener('click', () => { settings.pixivView = false; saveSettings(); paint(); });
       pixivB.addEventListener('click', () => { settings.pixivView = true; saveSettings(); paint(); });
       bar.append(cardsB, pixivB);
       view.append(bar, el('div', 'pnp-cards'));
-      list.parentNode.insertBefore(view, list);
       list.__pnpView = view;
       view.__paint = paint;
     }
-    setListHidden(list, !settings.pixivView);
+    // where the cards go: before the list, or (when the list holds other things) where Pixiv's cards are
+    const roots = entries.map(([root]) => root);
+    const rootSet = new Set(roots);
+    const whole = ![...list.children].some((ch) => !rootSet.has(ch) && ch !== view && hasContent(ch));
+    if (view.__whole !== whole && view.__roots) for (const r of view.__roots) if (r.isConnected) hideEl(r, false);
+    view.__whole = whole;
+    view.__roots = roots;
+    if (whole) {
+      if (view.parentNode !== list.parentNode || view.nextElementSibling !== list) list.parentNode.insertBefore(view, list);
+      view.style.gridColumn = ''; view.style.flex = '';
+    } else {
+      if (view.parentNode !== list || view.nextElementSibling !== roots[0]) list.insertBefore(view, roots[0]);
+      view.style.gridColumn = '1 / -1'; view.style.flex = '0 0 100%'; // span the row if the list is a grid or flex row
+    }
     view.__paint();
     if (view.dataset.sig === sig) return;
     view.dataset.sig = sig;
@@ -1738,7 +1760,12 @@
     document.querySelectorAll('[data-pnp-tag]').forEach((a) => { delete a.dataset.pnpTag; a.classList.remove('pnp-dup'); });
     document.querySelectorAll('[data-pnp-id]').forEach((r) => { delete r.dataset.pnpId; });
     document.querySelectorAll('.pnp-cardsview').forEach((v) => v.remove());
-    document.querySelectorAll('*').forEach((n) => { if (n.__pnpView) { setListHidden(n, false); n.__pnpView = null; } });
+    document.querySelectorAll('*').forEach((n) => {
+      if (!n.__pnpView) return;
+      for (const r of n.__pnpView.__roots || []) hideEl(r, false);
+      setListHidden(n, false);
+      n.__pnpView = null;
+    });
     hidePop(true);
     scan();
     scanTags();
